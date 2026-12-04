@@ -35,6 +35,32 @@ router.put('/approve-seller/:id', async (req, res) => {
   }
 });
 
+/* =========================================
+   REJECT SELLER — New endpoint for admin panel
+========================================= */
+router.put('/admin/reject-seller/:id', async (req, res) => {
+  try {
+    const updatedUser = await User.findByIdAndUpdate(
+      req.params.id,
+      { role: 'REJECTED_SELLER' },
+      { new: true }
+    );
+
+    if (!updatedUser) {
+      return res.status(404).json({ error: 'Seller not found' });
+    }
+
+    res.json({
+      success: true,
+      message: 'Seller application rejected',
+      user: updatedUser
+    });
+  } catch (err) {
+    console.error('Reject seller error:', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // ==========================================
 // SUBSCRIBE NEWSLETTER ROUTE
 // ==========================================

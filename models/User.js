@@ -8,7 +8,7 @@ const userSchema = new mongoose.Schema({
   /* 🔥 YAHAN CHANGE HUA HAI: Enum mein nayi roles add kar di hain 🔥 */
   role: { 
     type: String, 
-    enum: ['CUSTOMER', 'PENDING_SELLER', 'SELLER', 'ADMIN'], 
+    enum: ['CUSTOMER', 'PENDING_SELLER', 'SELLER', 'ADMIN', 'REJECTED_SELLER'], 
     default: 'CUSTOMER' 
   }
 }, { timestamps: true });

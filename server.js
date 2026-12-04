@@ -48,7 +48,59 @@ app.use('/api/payment', paymentRoutes);
 //ADMIN ROUTE
 const adminRoutes = require('./routes/admin');
 app.use('/api/admin', adminRoutes);
-// ========================================
+
+const ReviewSchema = new mongoose.Schema({
+  productId: { type: String, required: true, index: true },
+  name: { type: String, required: true },
+  rating: { type: Number, required: true, min: 1, max: 5 },
+  title: { type: String, required: true },
+  comment: { type: String, required: true },
+  verified: { type: Boolean, default: true },
+  helpful: { type: Number, default: 0 },
+  tag: { type: String, default: 'Verified Buyer' },
+  createdAt: { type: Date, default: Date.now },
+});
+
+const Review = mongoose.models.Review || mongoose.model('Review', ReviewSchema);
+
+app.get('/api/products/:productId/reviews', async (req, res) => {
+  try {
+    const reviews = await Review.find({ productId: req.params.productId }).sort({ createdAt: -1 });
+    res.json(reviews);
+  } catch (err) {
+    res.status(500).json({ message: 'Failed to load reviews' });
+  }
+});
+
+app.post('/api/products/:productId/reviews', async (req, res) => {
+  try {
+    const { name, rating, title, comment } = req.body;
+    const review = await Review.create({
+      productId: req.params.productId,
+      name: name || 'Zippy Customer',
+      rating: Number(rating),
+      title,
+      comment,
+      tag: Number(rating) >= 4 ? 'Recommended' : 'Customer Feedback',
+    });
+    res.status(201).json(review);
+  } catch (err) {
+    res.status(500).json({ message: 'Failed to save review' });
+  }
+});
+
+app.post('/api/products/:productId/reviews/:reviewId/helpful', async (req, res) => {
+  try {
+    const updated = await Review.findByIdAndUpdate(
+      req.params.reviewId,
+      { $inc: { helpful: 1 } },
+      { new: true }
+    );
+    res.json(updated);
+  } catch (err) {
+    res.status(500).json({ message: 'Failed to update vote' });
+  }
+});
 
 // ==========================================
 // 1. MONGODB DATABASE CONNECTION

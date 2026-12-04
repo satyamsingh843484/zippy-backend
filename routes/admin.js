@@ -35,29 +35,25 @@ router.put('/approve-seller/:id', async (req, res) => {
   }
 });
 
-/* =========================================
-   REJECT SELLER — New endpoint for admin panel
-========================================= */
-router.put('/admin/reject-seller/:id', async (req, res) => {
+// API 3: Kisi pending seller ko Reject karna (Application reject karna)
+router.put('/reject-seller/:id', async (req, res) => {
   try {
+    const sellerId = req.params.id;
+
+    // Role ko PENDING_SELLER se REJECTED_SELLER mein update kar rahe hain
     const updatedUser = await User.findByIdAndUpdate(
-      req.params.id,
+      sellerId,
       { role: 'REJECTED_SELLER' },
       { new: true }
     );
 
     if (!updatedUser) {
-      return res.status(404).json({ error: 'Seller not found' });
+      return res.status(404).json({ message: "User not found!" });
     }
 
-    res.json({
-      success: true,
-      message: 'Seller application rejected',
-      user: updatedUser
-    });
-  } catch (err) {
-    console.error('Reject seller error:', err);
-    res.status(500).json({ error: err.message });
+    res.status(200).json({ message: "Seller Rejected Successfully!", user: updatedUser });
+  } catch (error) {
+    res.status(500).json({ message: "Error rejecting seller", error: error.message });
   }
 });
 

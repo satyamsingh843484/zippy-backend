@@ -52,6 +52,9 @@ app.use('/api/admin', adminRoutes);
 // 🔥 REAL DELIVERY ADDRESSES ROUTE
 const addressRoutes = require('./routes/addresses');
 app.use('/api/addresses', addressRoutes);
+// 🔥 REAL ZIPPY WALLET ROUTE
+const walletRoutes = require('./routes/wallet');
+app.use('/api/wallet', walletRoutes);
 
 const ReviewSchema = new mongoose.Schema({
   productId: { type: String, required: true, index: true },

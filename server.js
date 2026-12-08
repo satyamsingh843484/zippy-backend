@@ -49,6 +49,10 @@ app.use('/api/payment', paymentRoutes);
 const adminRoutes = require('./routes/admin');
 app.use('/api/admin', adminRoutes);
 
+// 🔥 REAL DELIVERY ADDRESSES ROUTE
+const addressRoutes = require('./routes/addresses');
+app.use('/api/addresses', addressRoutes);
+
 const ReviewSchema = new mongoose.Schema({
   productId: { type: String, required: true, index: true },
   name: { type: String, required: true },

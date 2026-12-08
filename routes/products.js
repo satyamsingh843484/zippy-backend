@@ -55,6 +55,32 @@ router.get('/all', async (req, res) => {
   }
 });
 
+// Toggle product In Stock / Out of Stock
+router.patch('/:id/toggle-stock', async (req, res) => {
+  try {
+    const product = await Product.findById(req.params.id);
+    if (!product) {
+      return res.status(404).json({ message: 'Product not found' });
+    }
+
+    const nextInStock =
+      typeof req.body?.inStock === 'boolean' ? req.body.inStock : !product.inStock;
+
+    product.inStock = nextInStock;
+    if (typeof req.body?.stock === 'number') {
+      product.stock = Math.max(0, req.body.stock);
+    } else if (nextInStock && product.stock === 0) {
+      product.stock = 10;
+    }
+
+    await product.save();
+    res.json(product);
+  } catch (err) {
+    console.error('Toggle stock error:', err);
+    res.status(500).json({ message: 'Failed to update stock status' });
+  }
+});
+
 // API 3: Live Search API (Smart Suggestions)
 router.get('/search', async (req, res) => {
   try {

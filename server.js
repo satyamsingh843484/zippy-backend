@@ -24,7 +24,13 @@ io.on('connection', (socket) => {
 const PORT = process.env.PORT || 8080;
 
 // Middlewares
-app.use(cors());
+app.use(
+  cors({
+    origin: true,
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    credentials: true,
+  })
+);
 app.use(express.json());
 
 // Upload folder ko public banana (Taki frontend me images dikh sake)

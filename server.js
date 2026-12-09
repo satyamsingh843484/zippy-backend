@@ -55,6 +55,7 @@ app.use('/api/addresses', addressRoutes);
 // 🔥 REAL ZIPPY WALLET ROUTE
 const walletRoutes = require('./routes/wallet');
 app.use('/api/wallet', walletRoutes);
+app.use('/api/coupons', require('./routes/coupons'));
 
 const ReviewSchema = new mongoose.Schema({
   productId: { type: String, required: true, index: true },

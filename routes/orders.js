@@ -1,74 +1,163 @@
 const express = require('express');
 const router = express.Router();
 const Order = require('../models/Order');
+const Coupon = require('../models/Coupon');
 
-// API 1: Customer Order Place Karega (Checkout)
+// API 1: Customer Order Place Karega (Checkout + Server-Side Coupon Enforcement)
 router.post('/place', async (req, res) => {
   try {
-    // Ab frontend se body me poora cart aur deliveryAddress aayega
     const {
       customerName,
       customerId,
-      totalAmount,
-      cart,
+      cart = [],
       deliveryAddress,
       deliveryNote,
-      paymentId
+      paymentId,
+      couponCode,
+      deliveryFee = 0,
     } = req.body;
 
-    // Smart Logic: Cart me jitne alag-alag sellers hain, unke liye alag order banega
-    const sellerOrders = {};
+    if (!Array.isArray(cart) || cart.length === 0) {
+      return res.status(400).json({ message: 'Cart is empty' });
+    }
 
-    cart.forEach(item => {
-      // Agar item ka sellerId nahi hai (jaise cafe products), toh 'ADMIN_CAFE' ko bhej do
+    // 1. Group items by seller & calculate exact cart subtotal server-side
+    const sellerOrders = {};
+    let cartSubtotal = 0;
+
+    cart.forEach((item) => {
       const sId = item.sellerId || 'ADMIN_CAFE';
+      const itemPrice = Math.max(0, Number(item.price) || 0);
+      const itemQty = Math.max(1, Number(item.quantity) || 1);
+      const lineTotal = itemPrice * itemQty;
+
       if (!sellerOrders[sId]) {
-        sellerOrders[sId] = { items: [], total: 0 };
+        sellerOrders[sId] = { items: [], subtotal: 0 };
       }
       sellerOrders[sId].items.push(item);
-      // Sirf usi seller ke items ka total calculate karo
-      sellerOrders[sId].total += (item.price * item.quantity);
+      sellerOrders[sId].subtotal += lineTotal;
+      cartSubtotal += lineTotal;
     });
 
-    // Har seller ke liye alag order database me save karo
-    for (const sId in sellerOrders) {
+    // 2. Server-side coupon validation & atomic redemption (prevents single-use abuse)
+    const cleanCode = String(couponCode || '').trim().toUpperCase();
+    const effectiveUserId =
+      String(customerId || '').trim() ||
+      String(deliveryAddress?.phone || '').trim() ||
+      null;
+
+    let appliedCouponCode = '';
+    let totalItemDiscount = 0;
+    let freeDelivery = false;
+    let finalDeliveryFee = Math.max(0, Number(deliveryFee) || 0);
+
+    if (cleanCode) {
+      const evalResult = await Coupon.evaluate({
+        code: cleanCode,
+        subtotal: cartSubtotal,
+        deliveryFee: finalDeliveryFee,
+        userId: effectiveUserId,
+      });
+
+      if (!evalResult.valid) {
+        return res
+          .status(evalResult.status || 400)
+          .json({ message: evalResult.message });
+      }
+
+      const redeemResult = await Coupon.redeem({
+        code: cleanCode,
+        userId: effectiveUserId,
+      });
+
+      if (!redeemResult.redeemed) {
+        return res.status(409).json({ message: redeemResult.message });
+      }
+
+      appliedCouponCode = evalResult.coupon.code;
+      freeDelivery = Boolean(evalResult.freeDelivery);
+      finalDeliveryFee = evalResult.finalDeliveryFee;
+      totalItemDiscount = freeDelivery ? 0 : evalResult.discountAmount;
+    }
+
+    // 3. Distribute coupon discount proportionally across sellers (handles rounding accurately)
+    const sellerIds = Object.keys(sellerOrders);
+    let remainingDiscount = totalItemDiscount;
+    const savedOrders = [];
+
+    for (let i = 0; i < sellerIds.length; i++) {
+      const sId = sellerIds[i];
+      const sellerSubtotal = sellerOrders[sId].subtotal;
+
+      let sellerDiscount = 0;
+      if (totalItemDiscount > 0 && cartSubtotal > 0) {
+        if (i === sellerIds.length - 1) {
+          sellerDiscount = Math.min(sellerSubtotal, remainingDiscount);
+        } else {
+          sellerDiscount = Math.min(
+            sellerSubtotal,
+            Math.round((sellerSubtotal / cartSubtotal) * totalItemDiscount)
+          );
+          remainingDiscount = Math.max(0, remainingDiscount - sellerDiscount);
+        }
+      }
+
+      const sellerFinalTotal = Math.max(0, sellerSubtotal - sellerDiscount);
+
       const newOrder = new Order({
-        customerName: customerName,
+        customerName,
         customerId: customerId || '',
-        totalAmount: sellerOrders[sId].total, // Us seller ka kitna bill hua
+        subtotalAmount: sellerSubtotal,
+        discountAmount: sellerDiscount,
+        deliveryFee: i === 0 ? finalDeliveryFee : 0,
+        couponCode: appliedCouponCode,
+        freeDelivery,
+        totalAmount: sellerFinalTotal,
         sellerId: sId,
         items: sellerOrders[sId].items,
         paymentId: paymentId || '',
         deliveryNote: deliveryNote || '',
-        deliveryAddress: deliveryAddress || {}
+        deliveryAddress: deliveryAddress || {},
       });
-      await newOrder.save();
+
+      const saved = await newOrder.save();
+      savedOrders.push(saved);
     }
 
-    res.status(201).json({ message: "Multi-Vendor Order placed successfully! ⚡" });
+    res.status(201).json({
+      message: 'Multi-Vendor Order placed successfully! ⚡',
+      orders: savedOrders,
+      couponApplied: appliedCouponCode
+        ? {
+            code: appliedCouponCode,
+            discountAmount: freeDelivery ? Number(deliveryFee) || 0 : totalItemDiscount,
+            freeDelivery,
+          }
+        : null,
+    });
   } catch (error) {
-    console.error(error);
-    res.status(500).json({ message: "Server Error", error: error.message });
+    console.error('Order placement error:', error);
+    res.status(500).json({ message: 'Server Error', error: error.message });
   }
 });
 
 // API 2: Saare Orders Fetch Karna (Customer Account ke liye)
 router.get('/all', async (req, res) => {
   try {
-    const orders = await Order.find().sort({ createdAt: -1 }); // Latest sabse upar
+    const orders = await Order.find().sort({ createdAt: -1 });
     res.status(200).json(orders);
   } catch (error) {
-    res.status(500).json({ message: "Server Error", error: error.message });
+    res.status(500).json({ message: 'Server Error', error: error.message });
   }
 });
 
-// 🔥 API 3: NAYA ROUTE - Sirf specific seller ke orders lana
+// API 3: Sirf specific seller ke orders lana
 router.get('/seller/:sellerId', async (req, res) => {
   try {
     const orders = await Order.find({ sellerId: req.params.sellerId }).sort({ createdAt: -1 });
     res.status(200).json(orders);
   } catch (error) {
-    res.status(500).json({ message: "Server Error", error: error.message });
+    res.status(500).json({ message: 'Server Error', error: error.message });
   }
 });
 
@@ -79,9 +168,9 @@ router.post('/update', async (req, res) => {
     const status = req.query.status;
 
     const updatedOrder = await Order.findByIdAndUpdate(orderId, { status }, { new: true });
-    res.status(200).json({ message: "Order status updated!", order: updatedOrder });
+    res.status(200).json({ message: 'Order status updated!', order: updatedOrder });
   } catch (error) {
-    res.status(500).json({ message: "Server Error", error: error.message });
+    res.status(500).json({ message: 'Server Error', error: error.message });
   }
 });
 

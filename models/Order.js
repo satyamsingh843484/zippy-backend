@@ -3,13 +3,18 @@ const mongoose = require('mongoose');
 const orderSchema = new mongoose.Schema({
   customerName: { type: String, required: true },
   customerId: { type: String, default: '' },
+  subtotalAmount: { type: Number, default: 0 },
+  discountAmount: { type: Number, default: 0 },
+  deliveryFee: { type: Number, default: 0 },
+  couponCode: { type: String, default: '' },
+  freeDelivery: { type: Boolean, default: false },
   totalAmount: { type: Number, required: true },
 
-  // 🔥 NAYE FIELDS: Multi-Vendor Logic ke liye
+  // Multi-Vendor Logic
   sellerId: { type: String, required: true },
   items: { type: Array, default: [] },
 
-  // 🔥 REAL DELIVERY ADDRESS & PAYMENT DETAILS
+  // Delivery Address & Payment Details
   paymentId: { type: String, default: '' },
   deliveryNote: { type: String, default: '' },
   deliveryAddress: {
@@ -25,7 +30,11 @@ const orderSchema = new mongoose.Schema({
     lng: { type: Number, default: null }
   },
 
-  status: { type: String, enum: ['RECEIVED', 'PACKING', 'DISPATCHED', 'DELIVERED'], default: 'RECEIVED' }
+  status: {
+    type: String,
+    enum: ['RECEIVED', 'PACKING', 'DISPATCHED', 'DELIVERED'],
+    default: 'RECEIVED'
+  }
 }, { timestamps: true });
 
-module.exports = mongoose.model('Order', orderSchema);
+module.exports = mongoose.models.Order || mongoose.model('Order', orderSchema);

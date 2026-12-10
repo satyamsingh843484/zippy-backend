@@ -3,6 +3,7 @@ const mongoose = require('mongoose');
 const orderSchema = new mongoose.Schema({
   customerName: { type: String, required: true },
   customerId: { type: String, default: '' },
+  customerEmail: { type: String, default: '' },
   subtotalAmount: { type: Number, default: 0 },
   discountAmount: { type: Number, default: 0 },
   deliveryFee: { type: Number, default: 0 },

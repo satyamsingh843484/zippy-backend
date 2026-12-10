@@ -2,13 +2,15 @@ const express = require('express');
 const router = express.Router();
 const Order = require('../models/Order');
 const Coupon = require('../models/Coupon');
+const { sendOrderEmail } = require('../utils/sendOrderEmail');
 
-// API 1: Customer Order Place Karega (Checkout + Server-Side Coupon Enforcement)
+// API 1: Customer Order Place Karega (Checkout + Coupon Enforcement + Email Notification)
 router.post('/place', async (req, res) => {
   try {
     const {
       customerName,
       customerId,
+      customerEmail,
       cart = [],
       deliveryAddress,
       deliveryNote,
@@ -21,7 +23,11 @@ router.post('/place', async (req, res) => {
       return res.status(400).json({ message: 'Cart is empty' });
     }
 
-    // 1. Group items by seller & calculate exact cart subtotal server-side
+    const resolvedEmail =
+      String(customerEmail || '').trim() ||
+      (String(customerId || '').includes('@') ? String(customerId).trim() : '');
+
+    // 1. Group items by seller & calculate exact cart subtotal
     const sellerOrders = {};
     let cartSubtotal = 0;
 
@@ -39,7 +45,7 @@ router.post('/place', async (req, res) => {
       cartSubtotal += lineTotal;
     });
 
-    // 2. Server-side coupon validation & atomic redemption (prevents single-use abuse)
+    // 2. Server-side coupon validation & atomic redemption
     const cleanCode = String(couponCode || '').trim().toUpperCase();
     const effectiveUserId =
       String(customerId || '').trim() ||
@@ -80,7 +86,7 @@ router.post('/place', async (req, res) => {
       totalItemDiscount = freeDelivery ? 0 : evalResult.discountAmount;
     }
 
-    // 3. Distribute coupon discount proportionally across sellers (handles rounding accurately)
+    // 3. Save multi-vendor orders
     const sellerIds = Object.keys(sellerOrders);
     let remainingDiscount = totalItemDiscount;
     const savedOrders = [];
@@ -107,6 +113,7 @@ router.post('/place', async (req, res) => {
       const newOrder = new Order({
         customerName,
         customerId: customerId || '',
+        customerEmail: resolvedEmail,
         subtotalAmount: sellerSubtotal,
         discountAmount: sellerDiscount,
         deliveryFee: i === 0 ? finalDeliveryFee : 0,
@@ -122,6 +129,22 @@ router.post('/place', async (req, res) => {
 
       const saved = await newOrder.save();
       savedOrders.push(saved);
+    }
+
+    // 4. Send instant order confirmation email
+    if (resolvedEmail) {
+      sendOrderEmail({
+        type: 'PLACED',
+        toEmail: resolvedEmail,
+        orderId: savedOrders[0]?._id,
+        customerName,
+        items: cart,
+        totalAmount: Math.max(0, cartSubtotal - totalItemDiscount + finalDeliveryFee),
+        discountAmount: freeDelivery ? Number(deliveryFee) || 0 : totalItemDiscount,
+        couponCode: appliedCouponCode,
+        deliveryFee: finalDeliveryFee,
+        deliveryAddress,
+      }).catch((err) => console.error('Order placed email error:', err));
     }
 
     res.status(201).json({
@@ -141,7 +164,7 @@ router.post('/place', async (req, res) => {
   }
 });
 
-// API 2: Saare Orders Fetch Karna (Customer Account ke liye)
+// API 2: Saare Orders Fetch Karna
 router.get('/all', async (req, res) => {
   try {
     const orders = await Order.find().sort({ createdAt: -1 });
@@ -161,13 +184,32 @@ router.get('/seller/:sellerId', async (req, res) => {
   }
 });
 
-// API 4: Order Status Update Karna
+// API 4: Order Status Update Karna + Email Notification
 router.post('/update', async (req, res) => {
   try {
     const orderId = req.query.orderId;
     const status = req.query.status;
 
     const updatedOrder = await Order.findByIdAndUpdate(orderId, { status }, { new: true });
+
+    if (
+      updatedOrder?.customerEmail &&
+      ['PACKING', 'DISPATCHED', 'DELIVERED'].includes(status)
+    ) {
+      sendOrderEmail({
+        type: status,
+        toEmail: updatedOrder.customerEmail,
+        orderId: updatedOrder._id,
+        customerName: updatedOrder.customerName,
+        items: updatedOrder.items,
+        totalAmount: updatedOrder.totalAmount,
+        discountAmount: updatedOrder.discountAmount,
+        couponCode: updatedOrder.couponCode,
+        deliveryFee: updatedOrder.deliveryFee,
+        deliveryAddress: updatedOrder.deliveryAddress,
+      }).catch((err) => console.error('Status update email error:', err));
+    }
+
     res.status(200).json({ message: 'Order status updated!', order: updatedOrder });
   } catch (error) {
     res.status(500).json({ message: 'Server Error', error: error.message });

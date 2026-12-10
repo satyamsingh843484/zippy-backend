@@ -5,6 +5,10 @@ const Order = require('../models/Order');
 const Coupon = require('../models/Coupon');
 const Wallet = require('../models/Wallet');
 const { sendOrderEmail } = require('../utils/sendOrderEmail');
+const {
+  evaluateCartPricing,
+  recordPromotionUsage,
+} = require('../utils/pricingEngine');
 
 const getRazorpay = () => {
   const key_id = process.env.RAZORPAY_KEY_ID;
@@ -18,7 +22,7 @@ const getRazorpay = () => {
 const formatOrderTag = (orderId) =>
   `ZIP-${String(orderId || '').slice(-6).toUpperCase()}`;
 
-// API 1: Customer Order Place Karega (Checkout + Coupon Enforcement + Email Notification)
+// API 1: Customer Order Place (Authoritative Server-Side Pricing + Offers + Coupon + Price Snapshot)
 router.post('/place', async (req, res) => {
   try {
     const {
@@ -30,7 +34,6 @@ router.post('/place', async (req, res) => {
       deliveryNote,
       paymentId,
       couponCode,
-      deliveryFee = 0,
     } = req.body;
 
     if (!Array.isArray(cart) || cart.length === 0) {
@@ -41,101 +44,134 @@ router.post('/place', async (req, res) => {
       String(customerEmail || '').trim() ||
       (String(customerId || '').includes('@') ? String(customerId).trim() : '');
 
-    // 1. Group items by seller & calculate exact cart subtotal
-    const sellerOrders = {};
-    let cartSubtotal = 0;
-
-    cart.forEach((item) => {
-      const sId = item.sellerId || 'ADMIN_CAFE';
-      const itemPrice = Math.max(0, Number(item.price) || 0);
-      const itemQty = Math.max(1, Number(item.quantity) || 1);
-      const lineTotal = itemPrice * itemQty;
-
-      if (!sellerOrders[sId]) {
-        sellerOrders[sId] = { items: [], subtotal: 0 };
-      }
-      sellerOrders[sId].items.push(item);
-      sellerOrders[sId].subtotal += lineTotal;
-      cartSubtotal += lineTotal;
-    });
-
-    // 2. Server-side coupon validation & atomic redemption
     const cleanCode = String(couponCode || '').trim().toUpperCase();
     const effectiveUserId =
       String(customerId || '').trim() ||
       String(deliveryAddress?.phone || '').trim() ||
       null;
 
+    // 1. Check user eligibility for NEW_USERS / EXISTING_USERS promotions
+    let isNewUser = null;
+    if (effectiveUserId) {
+      const priorOrder = await Order.exists({
+        customerId: effectiveUserId,
+        status: { $ne: 'CANCELLED' },
+      });
+      isNewUser = !priorOrder;
+    }
+
+    // 2. Authoritative server-side price calculation (ignores tampered client prices)
+    const cartPricing = await evaluateCartPricing({
+      cart,
+      couponCode: cleanCode,
+      userId: effectiveUserId,
+      isNewUser,
+    });
+
+    if (!cartPricing.valid) {
+      return res
+        .status(cartPricing.status || 400)
+        .json({ message: cartPricing.message || 'Unable to price cart' });
+    }
+
+    if (cleanCode && cartPricing.couponError) {
+      return res.status(400).json({ message: cartPricing.couponError });
+    }
+
+    // 3. Atomically redeem coupon if applied
     let appliedCouponCode = '';
-    let totalItemDiscount = 0;
-    let freeDelivery = false;
-    let finalDeliveryFee = Math.max(0, Number(deliveryFee) || 0);
-
-    if (cleanCode) {
-      const evalResult = await Coupon.evaluate({
-        code: cleanCode,
-        subtotal: cartSubtotal,
-        deliveryFee: finalDeliveryFee,
-        userId: effectiveUserId,
-      });
-
-      if (!evalResult.valid) {
-        return res
-          .status(evalResult.status || 400)
-          .json({ message: evalResult.message });
-      }
-
+    if (cartPricing.couponApplied?.code) {
       const redeemResult = await Coupon.redeem({
-        code: cleanCode,
+        code: cartPricing.couponApplied.code,
         userId: effectiveUserId,
       });
-
       if (!redeemResult.redeemed) {
         return res.status(409).json({ message: redeemResult.message });
       }
-
-      appliedCouponCode = evalResult.coupon.code;
-      freeDelivery = Boolean(evalResult.freeDelivery);
-      finalDeliveryFee = evalResult.finalDeliveryFee;
-      totalItemDiscount = freeDelivery ? 0 : evalResult.discountAmount;
+      appliedCouponCode = cartPricing.couponApplied.code;
     }
 
-    // 3. Save multi-vendor orders
+    // 4. Group server-priced items by seller with immutable snapshots
+    const sellerOrders = {};
+    cartPricing.items.forEach((item) => {
+      const sId = item.sellerId || 'ADMIN_CAFE';
+      if (!sellerOrders[sId]) {
+        sellerOrders[sId] = {
+          items: [],
+          mrpTotal: 0,
+          sellingTotal: 0,
+          subtotalBeforeBogo: 0,
+          bogoDiscount: 0,
+          subtotalAfterPromos: 0,
+        };
+      }
+      sellerOrders[sId].items.push(item);
+      sellerOrders[sId].mrpTotal += Number(item.lineMrp || 0);
+      sellerOrders[sId].sellingTotal += Number(item.lineSelling || 0);
+      sellerOrders[sId].subtotalBeforeBogo += Number(item.price || 0) * Number(item.quantity || 1);
+      sellerOrders[sId].bogoDiscount += Number(item.bogoDiscount || 0);
+      sellerOrders[sId].subtotalAfterPromos += Number(item.lineTotal || 0);
+    });
+
     const sellerIds = Object.keys(sellerOrders);
-    let remainingDiscount = totalItemDiscount;
+    let remainingCouponDiscount = Number(cartPricing.couponDiscount || 0);
     const savedOrders = [];
+    const snapshotTime = new Date();
 
     for (let i = 0; i < sellerIds.length; i++) {
       const sId = sellerIds[i];
-      const sellerSubtotal = sellerOrders[sId].subtotal;
+      const bucket = sellerOrders[sId];
 
-      let sellerDiscount = 0;
-      if (totalItemDiscount > 0 && cartSubtotal > 0) {
+      let sellerCouponDiscount = 0;
+      if (cartPricing.couponDiscount > 0 && cartPricing.subtotalAfterPromos > 0) {
         if (i === sellerIds.length - 1) {
-          sellerDiscount = Math.min(sellerSubtotal, remainingDiscount);
+          sellerCouponDiscount = Math.min(bucket.subtotalAfterPromos, remainingCouponDiscount);
         } else {
-          sellerDiscount = Math.min(
-            sellerSubtotal,
-            Math.round((sellerSubtotal / cartSubtotal) * totalItemDiscount)
+          sellerCouponDiscount = Math.min(
+            bucket.subtotalAfterPromos,
+            Math.round(
+              (bucket.subtotalAfterPromos / cartPricing.subtotalAfterPromos) *
+                cartPricing.couponDiscount
+            )
           );
-          remainingDiscount = Math.max(0, remainingDiscount - sellerDiscount);
+          remainingCouponDiscount = Math.max(0, remainingCouponDiscount - sellerCouponDiscount);
         }
       }
 
-      const sellerFinalTotal = Math.max(0, sellerSubtotal - sellerDiscount);
+      const sellerItemOfferDiscount = Math.max(
+        0,
+        bucket.mrpTotal - bucket.subtotalBeforeBogo
+      );
+      const sellerFinalTotal = Math.max(0, bucket.subtotalAfterPromos - sellerCouponDiscount);
+      const sellerDeliveryFee = i === 0 ? cartPricing.deliveryFee : 0;
+      const sellerDeliverySavings =
+        i === 0 ? Math.max(0, cartPricing.baseDeliveryFee - cartPricing.deliveryFee) : 0;
+      const sellerTotalSavings =
+        sellerItemOfferDiscount +
+        bucket.bogoDiscount +
+        sellerCouponDiscount +
+        sellerDeliverySavings;
 
       const newOrder = new Order({
         customerName,
         customerId: customerId || '',
         customerEmail: resolvedEmail,
-        subtotalAmount: sellerSubtotal,
-        discountAmount: sellerDiscount,
-        deliveryFee: i === 0 ? finalDeliveryFee : 0,
+        mrpTotal: bucket.mrpTotal,
+        sellingTotal: bucket.sellingTotal,
+        subtotalAmount: bucket.subtotalAfterPromos,
+        itemOfferDiscount: sellerItemOfferDiscount,
+        bogoDiscount: bucket.bogoDiscount,
+        couponDiscount: sellerCouponDiscount,
+        discountAmount: sellerCouponDiscount + bucket.bogoDiscount,
+        deliveryFee: sellerDeliveryFee,
         couponCode: appliedCouponCode,
-        freeDelivery,
+        freeDelivery: Boolean(cartPricing.freeDelivery),
+        totalSavings: sellerTotalSavings,
         totalAmount: sellerFinalTotal,
+        appliedPromotions: cartPricing.appliedPromotions || [],
+        pricingSnapshotAt: snapshotTime,
         sellerId: sId,
-        items: sellerOrders[sId].items,
+        items: bucket.items,
         paymentId: paymentId || '',
         deliveryNote: deliveryNote || '',
         deliveryAddress: deliveryAddress || {},
@@ -145,18 +181,26 @@ router.post('/place', async (req, res) => {
       savedOrders.push(saved);
     }
 
-    // 4. Send instant order confirmation email
+    // 5. Record usage limits for applied platform/BOGO/free-delivery promotions
+    if (cartPricing.appliedPromotionIds?.length > 0) {
+      await recordPromotionUsage(cartPricing.appliedPromotionIds, effectiveUserId);
+    }
+
+    // 6. Send instant order confirmation email with server-verified totals
     if (resolvedEmail) {
       sendOrderEmail({
         type: 'PLACED',
         toEmail: resolvedEmail,
         orderId: savedOrders[0]?._id,
         customerName,
-        items: cart,
-        totalAmount: Math.max(0, cartSubtotal - totalItemDiscount + finalDeliveryFee),
-        discountAmount: freeDelivery ? Number(deliveryFee) || 0 : totalItemDiscount,
+        items: cartPricing.items,
+        totalAmount: cartPricing.grandTotal,
+        discountAmount:
+          cartPricing.couponDiscount +
+          cartPricing.bogoSavings +
+          (cartPricing.freeDeliveryByCoupon ? cartPricing.baseDeliveryFee : 0),
         couponCode: appliedCouponCode,
-        deliveryFee: finalDeliveryFee,
+        deliveryFee: cartPricing.deliveryFee,
         deliveryAddress,
       }).catch((err) => console.error('Order placed email error:', err));
     }
@@ -164,13 +208,19 @@ router.post('/place', async (req, res) => {
     res.status(201).json({
       message: 'Multi-Vendor Order placed successfully! ⚡',
       orders: savedOrders,
-      couponApplied: appliedCouponCode
-        ? {
-            code: appliedCouponCode,
-            discountAmount: freeDelivery ? Number(deliveryFee) || 0 : totalItemDiscount,
-            freeDelivery,
-          }
-        : null,
+      couponApplied: cartPricing.couponApplied,
+      pricingSummary: {
+        mrpTotal: cartPricing.mrpTotal,
+        sellingTotal: cartPricing.sellingTotal,
+        subtotalAfterPromos: cartPricing.subtotalAfterPromos,
+        itemOfferSavings: cartPricing.itemOfferSavings,
+        bogoSavings: cartPricing.bogoSavings,
+        couponDiscount: cartPricing.couponDiscount,
+        deliveryFee: cartPricing.deliveryFee,
+        grandTotal: cartPricing.grandTotal,
+        totalSavings: cartPricing.totalSavings,
+        appliedPromotions: cartPricing.appliedPromotions,
+      },
     });
   } catch (error) {
     console.error('Order placement error:', error);
@@ -284,7 +334,6 @@ router.post('/cancel', async (req, res) => {
     const isRazorpayPayment = paymentId.startsWith('pay_');
     const walletUserId = String(existingOrder.customerId || userId || '').trim();
 
-    // If paid via Wallet originally, "Original Payment" also refunds to Wallet
     const effectiveRefundMethod =
       requestedMethod === 'ORIGINAL_PAYMENT' && isRazorpayPayment
         ? 'ORIGINAL_PAYMENT'
@@ -296,7 +345,6 @@ router.post('/cancel', async (req, res) => {
       });
     }
 
-    // Atomically lock order as CANCELLED to prevent duplicate refunds on double-click
     const lockedOrder = await Order.findOneAndUpdate(
       { _id: orderId, status: 'RECEIVED' },
       {
@@ -357,7 +405,6 @@ router.post('/cancel', async (req, res) => {
           updatedWalletBalance = updatedWallet.balance;
           walletRefundedAmount = refundAmount;
         } else {
-          // Original Payment via Razorpay (supports full & split Wallet+UPI payments)
           const razorpay = getRazorpay();
           const rzpPayment = await razorpay.payments.fetch(paymentId);
           const availablePaise = Math.max(
@@ -381,7 +428,6 @@ router.post('/cancel', async (req, res) => {
             finalRefundStatus = 'INITIATED';
           }
 
-          // If split payment (e.g. part Wallet + part Razorpay), refund remaining share to Wallet
           const remainingRupees = Math.max(0, refundAmount - razorpayRefundedAmount);
           if (remainingRupees > 0 && walletUserId) {
             const updatedWallet = await Wallet.findOneAndUpdate(
@@ -415,7 +461,6 @@ router.post('/cancel', async (req, res) => {
         }
       }
     } catch (refundError) {
-      // Rollback order to RECEIVED if Razorpay/Wallet refund failed so user never loses money
       console.error('Refund failed, rolling back cancellation:', refundError);
       await Order.findByIdAndUpdate(orderId, {
         $set: {

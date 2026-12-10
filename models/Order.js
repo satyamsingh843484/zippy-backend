@@ -4,12 +4,22 @@ const orderSchema = new mongoose.Schema({
   customerName: { type: String, required: true },
   customerId: { type: String, default: '' },
   customerEmail: { type: String, default: '' },
+
+  // Immutable Server-Side Order Price Snapshot
+  mrpTotal: { type: Number, default: 0 },
+  sellingTotal: { type: Number, default: 0 },
   subtotalAmount: { type: Number, default: 0 },
+  itemOfferDiscount: { type: Number, default: 0 },
+  bogoDiscount: { type: Number, default: 0 },
+  couponDiscount: { type: Number, default: 0 },
   discountAmount: { type: Number, default: 0 },
   deliveryFee: { type: Number, default: 0 },
   couponCode: { type: String, default: '' },
   freeDelivery: { type: Boolean, default: false },
+  totalSavings: { type: Number, default: 0 },
   totalAmount: { type: Number, required: true },
+  appliedPromotions: { type: Array, default: [] },
+  pricingSnapshotAt: { type: Date, default: Date.now },
 
   // Multi-Vendor Logic
   sellerId: { type: String, required: true },

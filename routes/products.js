@@ -2,56 +2,260 @@ const express = require('express');
 const router = express.Router();
 const multer = require('multer');
 const Product = require('../models/Product');
-const path = require('path');
+const { getPricingSettings } = require('../models/Promotion');
+const {
+  enrichProductsList,
+  getActivePromotionsAndSettings,
+  computeProductPricing,
+} = require('../utils/pricingEngine');
 
-// 👇👇 CLOUDINARY SETUP START 👇👇
+// CLOUDINARY SETUP
 const cloudinary = require('cloudinary').v2;
 const { CloudinaryStorage } = require('multer-storage-cloudinary');
 
-// ⚠️ DHYAN DEIN: Yahan apni API keys paste karni hain!
-cloudinary.config({ 
-  cloud_name: 'duhokqw0j', // Tumhara Cloud Name (screenshot se liya maine)
-  api_key: '736999584845369', 
-  api_secret: 'rVgkQtDvgghhadMoQNoxuiw4bUI' 
+cloudinary.config({
+  cloud_name: process.env.CLOUDINARY_CLOUD_NAME || 'duhokqw0j',
+  api_key: process.env.CLOUDINARY_API_KEY || '736999584845369',
+  api_secret: process.env.CLOUDINARY_API_SECRET || 'rVgkQtDvgghhadMoQNoxuiw4bUI',
 });
 
-// Image upload logic (Cloudinary Configuration)
 const storage = new CloudinaryStorage({
-  cloudinary: cloudinary,
+  cloudinary,
   params: {
-    folder: 'zippy_products', // Cloudinary mein is naam ke folder mein photos aayengi
+    folder: 'zippy_products',
     allowedFormats: ['jpg', 'jpeg', 'png', 'webp'],
   },
 });
-const upload = multer({ storage: storage });
-// 👆👆 CLOUDINARY SETUP END 👆👆
+const upload = multer({ storage });
 
+// Helpers for safely parsing multipart/form-data & JSON inputs
+const parseBool = (val) => {
+  if (typeof val === 'boolean') return val;
+  if (typeof val === 'string') return val.trim().toLowerCase() === 'true';
+  return false;
+};
 
-// API 1: Upload New Product (For Seller Dashboard)
+const parseOptionalDate = (val) => {
+  if (val === null || val === undefined || String(val).trim() === '') return null;
+  const d = new Date(val);
+  return Number.isNaN(d.getTime()) ? 'INVALID' : d;
+};
+
+function assertCanManageProduct(product, req) {
+  const actorRole = String(req.body?.actorRole || req.headers['x-user-role'] || '')
+    .trim()
+    .toLowerCase();
+  if (actorRole === 'admin') return { allowed: true, isAdmin: true };
+
+  const actorSellerId = String(
+    req.body?.actorSellerId || req.body?.sellerId || req.headers['x-seller-id'] || ''
+  ).trim();
+
+  if (actorSellerId && String(product.sellerId) !== actorSellerId) {
+    return {
+      allowed: false,
+      isAdmin: false,
+      message: 'Unauthorized: You can only modify pricing for your own products.',
+    };
+  }
+  return { allowed: true, isAdmin: false };
+}
+
+function buildValidatedSellerDiscount({ body, mrp, sellingPrice, settings, isAdmin }) {
+  const isActive = parseBool(body.discountActive ?? body.isActive);
+  const discountType =
+    String(body.discountType || 'PERCENTAGE').trim().toUpperCase() === 'FLAT'
+      ? 'FLAT'
+      : 'PERCENTAGE';
+
+  const rawDiscountVal = Number(body.discountValue ?? 0);
+  const rawDiscountedPrice =
+    body.discountedPrice !== undefined &&
+    body.discountedPrice !== null &&
+    String(body.discountedPrice).trim() !== ''
+      ? Number(body.discountedPrice)
+      : null;
+
+  if (!isActive && (!rawDiscountVal || rawDiscountVal <= 0) && rawDiscountedPrice === null) {
+    return {
+      valid: true,
+      sellerDiscount: {
+        isActive: false,
+        discountType: 'PERCENTAGE',
+        discountValue: 0,
+        discountedPrice: null,
+        badgeLabel: '',
+        startsAt: null,
+        endsAt: null,
+        approvalStatus: 'NONE',
+        rejectionReason: '',
+        updatedAt: new Date(),
+      },
+    };
+  }
+
+  let discountValue = Number.isFinite(rawDiscountVal) ? rawDiscountVal : 0;
+  let discountedPrice = sellingPrice;
+
+  // Support entering either discountValue OR target discountedPrice
+  if (
+    discountValue <= 0 &&
+    rawDiscountedPrice !== null &&
+    Number.isFinite(rawDiscountedPrice) &&
+    rawDiscountedPrice > 0 &&
+    rawDiscountedPrice < sellingPrice
+  ) {
+    if (discountType === 'FLAT') {
+      discountValue = Math.round(sellingPrice - rawDiscountedPrice);
+    } else {
+      discountValue = Math.round(((sellingPrice - rawDiscountedPrice) / sellingPrice) * 100);
+    }
+  }
+
+  if (!Number.isFinite(discountValue) || discountValue <= 0) {
+    return { valid: false, message: 'Discount value must be greater than 0.' };
+  }
+
+  if (discountType === 'PERCENTAGE') {
+    if (discountValue >= 100) {
+      return { valid: false, message: 'Discount percentage must be less than 100%.' };
+    }
+    discountedPrice = Math.round(sellingPrice - (sellingPrice * discountValue) / 100);
+  } else {
+    if (discountValue >= sellingPrice) {
+      return {
+        valid: false,
+        message: 'Flat discount must be less than the selling price.',
+      };
+    }
+    discountedPrice = Math.round(sellingPrice - discountValue);
+  }
+
+  if (discountedPrice < 1) {
+    return { valid: false, message: 'Discounted price must be at least ₹1.' };
+  }
+
+  const maxCap = Number(settings?.maxSellerDiscountPercent ?? 60);
+  const effectivePctOnMrp =
+    mrp > 0 ? Math.round(((mrp - discountedPrice) / mrp) * 100) : 0;
+
+  if (!isAdmin && effectivePctOnMrp > maxCap) {
+    return {
+      valid: false,
+      message: `Total discount (${effectivePctOnMrp}% off MRP) exceeds the platform seller cap of ${maxCap}%.`,
+    };
+  }
+
+  const startsAt = parseOptionalDate(body.discountStartsAt ?? body.startsAt);
+  const endsAt = parseOptionalDate(body.discountEndsAt ?? body.endsAt);
+
+  if (startsAt === 'INVALID' || endsAt === 'INVALID') {
+    return { valid: false, message: 'Invalid discount start or end date.' };
+  }
+  if (startsAt && endsAt && endsAt <= startsAt) {
+    return { valid: false, message: 'Discount end date must be after the start date.' };
+  }
+
+  const requireApproval = settings?.requireAdminApprovalForSellerDiscount !== false;
+  const approvalStatus = !isActive
+    ? 'NONE'
+    : isAdmin || !requireApproval
+    ? 'APPROVED'
+    : 'PENDING';
+
+  return {
+    valid: true,
+    sellerDiscount: {
+      isActive,
+      discountType,
+      discountValue: Math.round(discountValue),
+      discountedPrice,
+      badgeLabel: String(body.discountBadge || body.badgeLabel || '').trim().slice(0, 28),
+      startsAt,
+      endsAt,
+      approvalStatus,
+      rejectionReason: '',
+      reviewedBy: isAdmin ? 'ADMIN' : '',
+      reviewedAt: isAdmin ? new Date() : null,
+      updatedAt: new Date(),
+    },
+  };
+}
+
+// API 1: Upload New Product (For Seller Dashboard — supports MRP, Selling Price & Optional Scheduled Discount)
 router.post('/upload', upload.single('file'), async (req, res) => {
   try {
-    const { title, price, category, sellerId } = req.body; 
-    
-    // 🔥 YAHAN CHANGE HUA HAI: Ab file.filename nahi, balki file.path (live URL) save hoga
-    const imagePath = req.file.path;
+    const { title, price, mrp, category, sellerId, stock } = req.body;
+    if (!req.file?.path) {
+      return res.status(400).json({ message: 'Product image is required.' });
+    }
 
-    const newProduct = new Product({ title, price, category, imagePath, sellerId }); 
+    const sellingPrice = Math.round(Number(price));
+    const parsedMrp =
+      mrp !== undefined && mrp !== null && String(mrp).trim() !== ''
+        ? Math.round(Number(mrp))
+        : sellingPrice;
+
+    if (!Number.isFinite(sellingPrice) || sellingPrice <= 0) {
+      return res.status(400).json({ message: 'Selling price must be greater than ₹0.' });
+    }
+    if (!Number.isFinite(parsedMrp) || parsedMrp < sellingPrice) {
+      return res.status(400).json({ message: 'MRP cannot be lower than the selling price.' });
+    }
+
+    const settings = await getPricingSettings();
+    const isAdmin =
+      String(req.body?.actorRole || '').trim().toLowerCase() === 'admin';
+
+    let sellerDiscount = undefined;
+    if (
+      req.body.discountActive !== undefined ||
+      req.body.discountValue !== undefined ||
+      req.body.discountedPrice !== undefined
+    ) {
+      const check = buildValidatedSellerDiscount({
+        body: req.body,
+        mrp: parsedMrp,
+        sellingPrice,
+        settings,
+        isAdmin,
+      });
+      if (!check.valid) {
+        return res.status(400).json({ message: check.message });
+      }
+      sellerDiscount = check.sellerDiscount;
+    }
+
+    const newProduct = new Product({
+      title: String(title || '').trim(),
+      mrp: parsedMrp,
+      price: sellingPrice,
+      category: String(category || '').trim(),
+      imagePath: req.file.path,
+      sellerId,
+      stock: stock !== undefined && Number.isFinite(Number(stock)) ? Math.max(0, Number(stock)) : 25,
+      ...(sellerDiscount ? { sellerDiscount } : {}),
+    });
+
     await newProduct.save();
 
-    res.status(201).json({ message: "Item added successfully!", product: newProduct });
+    const { activePromotions } = await getActivePromotionsAndSettings();
+    const enriched = computeProductPricing(newProduct, activePromotions, settings);
+
+    res.status(201).json({ message: 'Item added successfully!', product: enriched });
   } catch (error) {
-    res.status(500).json({ message: "Server Error", error: error.message });
+    res.status(500).json({ message: 'Server Error', error: error.message });
   }
 });
 
-// API 2: Get All Products (For Home Page)
+// API 2: Get All Products (Returns real server-computed MRP, finalPrice, discountPercent & active offers)
 router.get('/all', async (req, res) => {
   try {
-    // Newest products will appear first
-    const products = await Product.find().sort({ createdAt: -1 });
-    res.status(200).json(products);
+    const products = await Product.find().sort({ createdAt: -1 }).lean();
+    const enriched = await enrichProductsList(products);
+    res.status(200).json(enriched);
   } catch (error) {
-    res.status(500).json({ message: "Server Error", error: error.message });
+    res.status(500).json({ message: 'Server Error', error: error.message });
   }
 });
 
@@ -74,83 +278,220 @@ router.patch('/:id/toggle-stock', async (req, res) => {
     }
 
     await product.save();
-    res.json(product);
+    const { settings, activePromotions } = await getActivePromotionsAndSettings();
+    res.json(computeProductPricing(product, activePromotions, settings));
   } catch (err) {
     console.error('Toggle stock error:', err);
     res.status(500).json({ message: 'Failed to update stock status' });
   }
 });
 
-// API 3: Live Search API (Smart Suggestions)
+// API 3: Live Search API (Enriched with real pricing)
 router.get('/search', async (req, res) => {
   try {
     const query = req.query.q;
     if (!query) return res.status(200).json([]);
-    
-    // Case-insensitive search by title
+
     const products = await Product.find({
-      title: { $regex: query, $options: 'i' }
-    }).limit(5); // Limit to top 5 suggestions to prevent UI clutter
-    
-    res.status(200).json(products);
+      title: { $regex: query, $options: 'i' },
+    })
+      .limit(5)
+      .lean();
+
+    const enriched = await enrichProductsList(products);
+    res.status(200).json(enriched);
   } catch (error) {
-    res.status(500).json({ message: "Server Error", error: error.message });
+    res.status(500).json({ message: 'Server Error', error: error.message });
   }
 });
-
-// ==========================================
-// 💥 NEW FEATURES START HERE 💥
-// ==========================================
 
 // API 4: Delete Product (For Partner Dashboard)
 router.delete('/delete/:id', async (req, res) => {
   try {
     const productId = req.params.id;
-    
-    // Delete product from MongoDB
     const deletedProduct = await Product.findByIdAndDelete(productId);
-    
+
     if (!deletedProduct) {
-      return res.status(404).json({ message: "Product not found!" });
+      return res.status(404).json({ message: 'Product not found!' });
     }
-    
-    res.status(200).json({ message: "Product deleted successfully!" });
+
+    res.status(200).json({ message: 'Product deleted successfully!' });
   } catch (error) {
     console.error(error);
-    res.status(500).json({ message: "Error deleting product", error: error.message });
+    res.status(500).json({ message: 'Error deleting product', error: error.message });
   }
 });
 
-// API 5: Edit / Update Product (For Partner Dashboard)
+// API 5: Edit / Update Product (Supports MRP, Selling Price & Scheduled Seller Discount)
 router.put('/edit/:id', upload.single('file'), async (req, res) => {
   try {
     const productId = req.params.id;
-    const { title, price, category } = req.body;
+    const { title, price, mrp, category, stock } = req.body;
 
-    // Check if the product exists in the database
-    let product = await Product.findById(productId);
+    const product = await Product.findById(productId);
     if (!product) {
-      return res.status(404).json({ message: "Product not found!" });
+      return res.status(404).json({ message: 'Product not found!' });
     }
 
-    // Update with new details (or keep existing if not provided)
-    product.title = title || product.title;
-    product.price = price || product.price;
-    product.category = category || product.category;
+    const perm = assertCanManageProduct(product, req);
+    if (!perm.allowed) {
+      return res.status(403).json({ message: perm.message });
+    }
 
-    // 🔥 YAHAN CHANGE HUA HAI: 'filename' ki jagah Cloudinary ka 'path' aayega
-    // Update image path if a new photo is uploaded
+    const nextSellingPrice =
+      price !== undefined && String(price).trim() !== ''
+        ? Math.round(Number(price))
+        : product.price;
+    const nextMrp =
+      mrp !== undefined && String(mrp).trim() !== ''
+        ? Math.round(Number(mrp))
+        : Math.max(Number(product.mrp || nextSellingPrice), nextSellingPrice);
+
+    if (!Number.isFinite(nextSellingPrice) || nextSellingPrice <= 0) {
+      return res.status(400).json({ message: 'Selling price must be greater than ₹0.' });
+    }
+    if (!Number.isFinite(nextMrp) || nextMrp < nextSellingPrice) {
+      return res.status(400).json({ message: 'MRP cannot be lower than the selling price.' });
+    }
+
+    const settings = await getPricingSettings();
+
+    if (
+      req.body.discountActive !== undefined ||
+      req.body.discountValue !== undefined ||
+      req.body.discountedPrice !== undefined
+    ) {
+      const check = buildValidatedSellerDiscount({
+        body: req.body,
+        mrp: nextMrp,
+        sellingPrice: nextSellingPrice,
+        settings,
+        isAdmin: perm.isAdmin,
+      });
+      if (!check.valid) {
+        return res.status(400).json({ message: check.message });
+      }
+      product.sellerDiscount = check.sellerDiscount;
+    }
+
+    product.title = title ? String(title).trim() : product.title;
+    product.mrp = nextMrp;
+    product.price = nextSellingPrice;
+    product.category = category ? String(category).trim() : product.category;
+
+    if (stock !== undefined && String(stock).trim() !== '' && Number.isFinite(Number(stock))) {
+      product.stock = Math.max(0, Number(stock));
+    }
+
     if (req.file) {
       product.imagePath = req.file.path;
     }
 
-    // Save the final updates
     await product.save();
-    
-    res.status(200).json({ message: "Product updated successfully!", product });
+
+    const { activePromotions } = await getActivePromotionsAndSettings();
+    const enriched = computeProductPricing(product, activePromotions, settings);
+
+    res.status(200).json({ message: 'Product updated successfully!', product: enriched });
   } catch (error) {
     console.error(error);
-    res.status(500).json({ message: "Error updating product", error: error.message });
+    res.status(500).json({ message: 'Error updating product', error: error.message });
+  }
+});
+
+// API 6: Create, Edit or Schedule Seller Discount on a Product
+router.put('/:id/discount', async (req, res) => {
+  try {
+    const product = await Product.findById(req.params.id);
+    if (!product) {
+      return res.status(404).json({ message: 'Product not found' });
+    }
+
+    const perm = assertCanManageProduct(product, req);
+    if (!perm.allowed) {
+      return res.status(403).json({ message: perm.message });
+    }
+
+    const nextSellingPrice =
+      req.body.price !== undefined && String(req.body.price).trim() !== ''
+        ? Math.round(Number(req.body.price))
+        : product.price;
+    const nextMrp =
+      req.body.mrp !== undefined && String(req.body.mrp).trim() !== ''
+        ? Math.round(Number(req.body.mrp))
+        : Math.max(Number(product.mrp || nextSellingPrice), nextSellingPrice);
+
+    if (!Number.isFinite(nextSellingPrice) || nextSellingPrice <= 0) {
+      return res.status(400).json({ message: 'Selling price must be greater than ₹0.' });
+    }
+    if (!Number.isFinite(nextMrp) || nextMrp < nextSellingPrice) {
+      return res.status(400).json({ message: 'MRP cannot be lower than selling price.' });
+    }
+
+    const settings = await getPricingSettings();
+    const check = buildValidatedSellerDiscount({
+      body: { ...req.body, isActive: req.body.isActive ?? true },
+      mrp: nextMrp,
+      sellingPrice: nextSellingPrice,
+      settings,
+      isAdmin: perm.isAdmin,
+    });
+
+    if (!check.valid) {
+      return res.status(400).json({ message: check.message });
+    }
+
+    product.mrp = nextMrp;
+    product.price = nextSellingPrice;
+    product.sellerDiscount = check.sellerDiscount;
+    await product.save();
+
+    const { activePromotions } = await getActivePromotionsAndSettings();
+    const enriched = computeProductPricing(product, activePromotions, settings);
+
+    res.status(200).json({
+      message:
+        check.sellerDiscount.approvalStatus === 'PENDING'
+          ? 'Discount saved & submitted for Admin approval!'
+          : check.sellerDiscount.isActive
+          ? 'Discount is now active!'
+          : 'Discount saved.',
+      product: enriched,
+    });
+  } catch (error) {
+    console.error('Seller discount error:', error);
+    res.status(500).json({ message: 'Failed to update discount', error: error.message });
+  }
+});
+
+// API 7: Deactivate Seller Discount Instantly
+router.patch('/:id/discount/deactivate', async (req, res) => {
+  try {
+    const product = await Product.findById(req.params.id);
+    if (!product) {
+      return res.status(404).json({ message: 'Product not found' });
+    }
+
+    const perm = assertCanManageProduct(product, req);
+    if (!perm.allowed) {
+      return res.status(403).json({ message: perm.message });
+    }
+
+    product.sellerDiscount = {
+      ...(product.sellerDiscount?.toObject ? product.sellerDiscount.toObject() : product.sellerDiscount || {}),
+      isActive: false,
+      updatedAt: new Date(),
+    };
+    await product.save();
+
+    const { settings, activePromotions } = await getActivePromotionsAndSettings();
+    res.status(200).json({
+      message: 'Seller discount deactivated.',
+      product: computeProductPricing(product, activePromotions, settings),
+    });
+  } catch (error) {
+    console.error('Deactivate discount error:', error);
+    res.status(500).json({ message: 'Failed to deactivate discount', error: error.message });
   }
 });
 

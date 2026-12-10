@@ -62,6 +62,7 @@ app.use('/api/addresses', addressRoutes);
 const walletRoutes = require('./routes/wallet');
 app.use('/api/wallet', walletRoutes);
 app.use('/api/coupons', require('./routes/coupons'));
+app.use('/api/promotions', require('./routes/promotions'));
 
 const ReviewSchema = new mongoose.Schema({
   productId: { type: String, required: true, index: true },

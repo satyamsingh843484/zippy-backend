@@ -61,7 +61,10 @@ const orderSchema = new mongoose.Schema({
     default: 'NONE'
   },
   refundAmount: { type: Number, default: 0 },
-  refundId: { type: String, default: '' }
+  refundId: { type: String, default: '' },
+  stockDeducted: { type: Boolean, default: true },
+  stockRestored: { type: Boolean, default: false },
+  stockRestoredAt: { type: Date, default: null }
 }, { timestamps: true });
 
 module.exports = mongoose.models.Order || mongoose.model('Order', orderSchema);

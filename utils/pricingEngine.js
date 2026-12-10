@@ -325,9 +325,13 @@ function computeProductPricing(
   }
 
   const activeOffer = applicableOffers[0] || null;
+  const normalizedStock =
+    raw.inStock === false ? 0 : Math.max(0, Math.round(Number(raw.stock ?? 25)));
 
   return {
     ...raw,
+    stock: normalizedStock,
+    inStock: raw.inStock !== false && normalizedStock > 0,
     mrp,
     sellingPrice,
     basePrice: sellingPrice,
@@ -433,6 +437,7 @@ async function evaluateCartPricing({
   let subtotalBeforeBogo = 0;
   let bogoSavings = 0;
   let anyNonStackablePromoApplied = false;
+  const stockErrors = [];
 
   for (const cartItem of cart) {
     const qty = Math.max(1, Math.min(99, Math.round(Number(cartItem.quantity) || 1)));
@@ -513,6 +518,20 @@ async function evaluateCartPricing({
     sellingTotal += lineSelling;
     subtotalBeforeBogo += lineAfterItemPromo;
     bogoSavings += itemBogoDiscount;
+    const availableStock = dbProduct
+      ? dbProduct.inStock === false
+        ? 0
+        : Math.max(0, Math.round(Number(dbProduct.stock ?? 25)))
+      : 99;
+    const itemInStock = dbProduct ? dbProduct.inStock !== false && availableStock > 0 : true;
+    let stockIssue = '';
+    if (!itemInStock) {
+      stockIssue = `"${sourceProduct.title}" is currently out of stock.`;
+      stockErrors.push(stockIssue);
+    } else if (qty > availableStock) {
+      stockIssue = `Only ${availableStock} left of "${sourceProduct.title}" (you have ${qty} in cart).`;
+      stockErrors.push(stockIssue);
+    }
 
     pricedItems.push({
       _id: String(sourceProduct._id),
@@ -522,6 +541,9 @@ async function evaluateCartPricing({
       category: sourceProduct.category || 'General',
       sellerId: sourceProduct.sellerId || 'ADMIN_CAFE',
       quantity: qty,
+      availableStock,
+      inStock: itemInStock,
+      stockIssue,
       mrp: pInfo.mrp,
       sellingPrice: pInfo.sellingPrice,
       price: pInfo.finalPrice, // Unit final price before BOGO
@@ -642,6 +664,8 @@ async function evaluateCartPricing({
     totalSavings,
     appliedPromotionIds: Array.from(appliedPromotionIds),
     appliedPromotions: appliedPromotionsSummary,
+    hasStockIssues: stockErrors.length > 0,
+    stockErrors,
     settings: {
       freeDeliveryThreshold: threshold,
       defaultDeliveryFee: Number(settings.defaultDeliveryFee ?? 25),

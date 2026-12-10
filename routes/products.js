@@ -233,7 +233,14 @@ router.post('/upload', upload.single('file'), async (req, res) => {
       category: String(category || '').trim(),
       imagePath: req.file.path,
       sellerId,
-      stock: stock !== undefined && Number.isFinite(Number(stock)) ? Math.max(0, Number(stock)) : 25,
+      stock:
+        stock !== undefined && String(stock).trim() !== '' && Number.isFinite(Number(stock))
+          ? Math.max(0, Math.round(Number(stock)))
+          : 25,
+      inStock:
+        stock !== undefined && String(stock).trim() !== '' && Number.isFinite(Number(stock))
+          ? Math.max(0, Math.round(Number(stock))) > 0
+          : true,
       ...(sellerDiscount ? { sellerDiscount } : {}),
     });
 
@@ -271,9 +278,11 @@ router.patch('/:id/toggle-stock', async (req, res) => {
       typeof req.body?.inStock === 'boolean' ? req.body.inStock : !product.inStock;
 
     product.inStock = nextInStock;
-    if (typeof req.body?.stock === 'number') {
-      product.stock = Math.max(0, req.body.stock);
-    } else if (nextInStock && product.stock === 0) {
+    if (typeof req.body?.stock === 'number' && Number.isFinite(req.body.stock)) {
+      const safeStock = Math.max(0, Math.round(req.body.stock));
+      product.stock = safeStock;
+      product.inStock = safeStock > 0 ? nextInStock : false;
+    } else if (nextInStock && Number(product.stock ?? 0) <= 0) {
       product.stock = 10;
     }
 
@@ -380,7 +389,9 @@ router.put('/edit/:id', upload.single('file'), async (req, res) => {
     product.category = category ? String(category).trim() : product.category;
 
     if (stock !== undefined && String(stock).trim() !== '' && Number.isFinite(Number(stock))) {
-      product.stock = Math.max(0, Number(stock));
+      const nextStock = Math.max(0, Math.round(Number(stock)));
+      product.stock = nextStock;
+      product.inStock = nextStock > 0;
     }
 
     if (req.file) {
@@ -492,6 +503,54 @@ router.patch('/:id/discount/deactivate', async (req, res) => {
   } catch (error) {
     console.error('Deactivate discount error:', error);
     res.status(500).json({ message: 'Failed to deactivate discount', error: error.message });
+  }
+});
+// API 8: Atomic Quick Restock (+N units or set exact stock for Seller Dashboard)
+router.patch('/:id/restock', async (req, res) => {
+  try {
+    const existing = await Product.findById(req.params.id);
+    if (!existing) {
+      return res.status(404).json({ message: 'Product not found' });
+    }
+
+    const perm = assertCanManageProduct(existing, req);
+    if (!perm.allowed) {
+      return res.status(403).json({ message: perm.message });
+    }
+
+    const hasExactStock =
+      req.body?.stock !== undefined &&
+      String(req.body.stock).trim() !== '' &&
+      Number.isFinite(Number(req.body.stock));
+
+    let updated;
+    if (hasExactStock) {
+      const nextStock = Math.max(0, Math.round(Number(req.body.stock)));
+      updated = await Product.findByIdAndUpdate(
+        req.params.id,
+        { $set: { stock: nextStock, inStock: nextStock > 0 } },
+        { new: true }
+      );
+    } else {
+      const addQty = Math.max(1, Math.min(1000, Math.round(Number(req.body?.addQty ?? 10))));
+      const baseStock =
+        existing.inStock === false ? 0 : Math.max(0, Math.round(Number(existing.stock ?? 0)));
+      const nextStock = baseStock + addQty;
+      updated = await Product.findByIdAndUpdate(
+        req.params.id,
+        { $set: { stock: nextStock, inStock: true } },
+        { new: true }
+      );
+    }
+
+    const { settings, activePromotions } = await getActivePromotionsAndSettings();
+    res.status(200).json({
+      message: `Stock updated to ${updated.stock} units!`,
+      product: computeProductPricing(updated, activePromotions, settings),
+    });
+  } catch (error) {
+    console.error('Restock error:', error);
+    res.status(500).json({ message: 'Failed to restock product', error: error.message });
   }
 });
 

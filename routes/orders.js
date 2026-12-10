@@ -9,6 +9,10 @@ const {
   evaluateCartPricing,
   recordPromotionUsage,
 } = require('../utils/pricingEngine');
+const {
+  reserveStockAtomically,
+  restoreStockAtomically,
+} = require('../utils/stockManager');
 
 const getRazorpay = () => {
   const key_id = process.env.RAZORPAY_KEY_ID;
@@ -78,7 +82,24 @@ router.post('/place', async (req, res) => {
       return res.status(400).json({ message: cartPricing.couponError });
     }
 
-    // 3. Atomically redeem coupon if applied
+    // 2B. Fast-fail if any cart item is out of stock or exceeds available stock
+    if (cartPricing.hasStockIssues && cartPricing.stockErrors?.length > 0) {
+      return res.status(409).json({
+        message: cartPricing.stockErrors[0],
+        stockErrors: cartPricing.stockErrors,
+      });
+    }
+
+    // 2C. Atomically reserve (decrement) stock across all items with rollback protection
+    const stockReservation = await reserveStockAtomically(cartPricing.items);
+    if (!stockReservation.ok) {
+      return res.status(stockReservation.status || 409).json({
+        message: stockReservation.message,
+        failedItem: stockReservation.failedItem || null,
+      });
+    }
+
+    // 3. Atomically redeem coupon if applied (restore reserved stock if coupon fails)
     let appliedCouponCode = '';
     if (cartPricing.couponApplied?.code) {
       const redeemResult = await Coupon.redeem({
@@ -86,6 +107,7 @@ router.post('/place', async (req, res) => {
         userId: effectiveUserId,
       });
       if (!redeemResult.redeemed) {
+        await restoreStockAtomically(stockReservation.reserved);
         return res.status(409).json({ message: redeemResult.message });
       }
       appliedCouponCode = cartPricing.couponApplied.code;
@@ -118,6 +140,7 @@ router.post('/place', async (req, res) => {
     const savedOrders = [];
     const snapshotTime = new Date();
 
+    try {
     for (let i = 0; i < sellerIds.length; i++) {
       const sId = sellerIds[i];
       const bucket = sellerOrders[sId];
@@ -175,11 +198,19 @@ router.post('/place', async (req, res) => {
         paymentId: paymentId || '',
         deliveryNote: deliveryNote || '',
         deliveryAddress: deliveryAddress || {},
+        stockDeducted: true,
+        stockRestored: false,
       });
 
       const saved = await newOrder.save();
       savedOrders.push(saved);
     }
+    } catch (orderSaveErr) {
+    if (stockReservation?.reserved?.length > 0) {
+      await restoreStockAtomically(stockReservation.reserved);
+    }
+    throw orderSaveErr;
+  }
 
     // 5. Record usage limits for applied platform/BOGO/free-delivery promotions
     if (cartPricing.appliedPromotionIds?.length > 0) {
@@ -479,12 +510,24 @@ router.post('/cancel', async (req, res) => {
       });
     }
 
+    // Auto-restock cancelled order items (idempotent guard via stockRestored)
+    let stockRestoredNow = false;
+    let restockedUnits = 0;
+    if (lockedOrder.stockDeducted !== false && !lockedOrder.stockRestored) {
+      const restockRes = await restoreStockAtomically(lockedOrder.items || []);
+      stockRestoredNow = true;
+      restockedUnits = restockRes.restoredCount || 0;
+    }
+
     const finalOrder = await Order.findByIdAndUpdate(
       orderId,
       {
         $set: {
           refundStatus: finalRefundStatus,
           refundId: finalRefundId,
+          ...(stockRestoredNow
+            ? { stockRestored: true, stockRestoredAt: new Date() }
+            : {}),
         },
       },
       { new: true }
@@ -519,6 +562,7 @@ router.post('/cancel', async (req, res) => {
       walletBalance: updatedWalletBalance,
       walletRefundedAmount,
       razorpayRefundedAmount,
+      restockedUnits,
     });
   } catch (error) {
     console.error('Order cancel error:', error);

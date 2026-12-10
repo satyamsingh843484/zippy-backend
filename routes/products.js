@@ -42,23 +42,29 @@ const parseOptionalDate = (val) => {
 };
 
 function assertCanManageProduct(product, req) {
-  const actorRole = String(req.body?.actorRole || req.headers['x-user-role'] || '')
-    .trim()
-    .toLowerCase();
-  if (actorRole === 'admin') return { allowed: true, isAdmin: true };
+  const actorRole = String(req.body?.actorRole || req.headers['x-user-role'] || '').toLowerCase();
+  if (actorRole === 'admin') return { allowed: true };
 
-  const actorSellerId = String(
-    req.body?.actorSellerId || req.body?.sellerId || req.headers['x-seller-id'] || ''
-  ).trim();
+  const ownerId = String(product.sellerId || '').trim().toLowerCase();
+  if (!ownerId) return { allowed: true };
 
-  if (actorSellerId && String(product.sellerId) !== actorSellerId) {
+  const candidates = [
+    req.body?.actorSellerId,
+    req.body?.actorUserId,
+    req.body?.actorEmail,
+    req.headers['x-seller-id'],
+  ]
+    .map((v) => String(v || '').trim().toLowerCase())
+    .filter(Boolean);
+
+  if (candidates.length > 0 && !candidates.includes(ownerId)) {
     return {
       allowed: false,
-      isAdmin: false,
       message: 'Unauthorized: You can only modify pricing for your own products.',
     };
   }
-  return { allowed: true, isAdmin: false };
+
+  return { allowed: true };
 }
 
 function buildValidatedSellerDiscount({ body, mrp, sellingPrice, settings, isAdmin }) {

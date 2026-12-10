@@ -33,9 +33,25 @@ const orderSchema = new mongoose.Schema({
 
   status: {
     type: String,
-    enum: ['RECEIVED', 'PACKING', 'DISPATCHED', 'DELIVERED'],
+    enum: ['RECEIVED', 'PACKING', 'DISPATCHED', 'DELIVERED', 'CANCELLED'],
     default: 'RECEIVED'
-  }
+  },
+
+  // Cancellation & Refund Tracking
+  cancelledAt: { type: Date, default: null },
+  cancelReason: { type: String, default: '' },
+  refundMethod: {
+    type: String,
+    enum: ['NONE', 'WALLET', 'ORIGINAL_PAYMENT'],
+    default: 'NONE'
+  },
+  refundStatus: {
+    type: String,
+    enum: ['NONE', 'INITIATED', 'COMPLETED', 'FAILED'],
+    default: 'NONE'
+  },
+  refundAmount: { type: Number, default: 0 },
+  refundId: { type: String, default: '' }
 }, { timestamps: true });
 
 module.exports = mongoose.models.Order || mongoose.model('Order', orderSchema);

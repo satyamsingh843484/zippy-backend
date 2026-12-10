@@ -33,6 +33,14 @@ const STATUS_META = {
     subtext: 'Hope you enjoy your order. Thank you for shopping with Zippy.',
     subjectPrefix: 'Order Delivered',
   },
+  CANCELLED: {
+    badge: 'ORDER CANCELLED',
+    badgeBg: '#fef2f2',
+    badgeColor: '#dc2626',
+    headline: 'Your order has been cancelled',
+    subtext: 'We have cancelled your order as requested. Your refund details are below.',
+    subjectPrefix: 'Order Cancelled & Refund Update',
+  },
 };
 
 const formatOrderTag = (orderId) =>
@@ -48,6 +56,11 @@ function buildOrderEmailHtml({
   couponCode = '',
   deliveryFee = 0,
   deliveryAddress = {},
+  refundMethod = '',
+  refundStatus = '',
+  refundAmount = 0,
+  refundId = '',
+  cancelReason = '',
 }) {
   const meta = STATUS_META[type] || STATUS_META.PLACED;
   const orderTag = formatOrderTag(orderId);
@@ -77,6 +90,37 @@ function buildOrderEmailHtml({
     .filter(Boolean)
     .join(', ');
 
+  const refundDestinationText =
+    refundMethod === 'WALLET'
+      ? 'Zippy Wallet (Credited Instantly)'
+      : 'Original Payment Method (5–7 working days via bank)';
+
+  const refundBlock =
+    type === 'CANCELLED' && Number(refundAmount) > 0
+      ? `
+        <div style="background:#f0fdf4;border:1px solid #bbf7d0;border-radius:14px;padding:14px 16px;margin-bottom:16px;">
+          <div style="font-size:12px;font-weight:800;color:#15803d;letter-spacing:0.04em;margin-bottom:8px;">
+            REFUND ${refundStatus === 'COMPLETED' ? 'COMPLETED' : 'INITIATED'}
+          </div>
+          <div style="font-size:13px;color:#14532d;margin-bottom:4px;">
+            <strong>Refund Amount:</strong> ₹${Number(refundAmount).toFixed(0)}
+          </div>
+          <div style="font-size:13px;color:#14532d;margin-bottom:4px;">
+            <strong>Destination:</strong> ${refundDestinationText}
+          </div>
+          ${
+            refundId
+              ? `<div style="font-size:12px;color:#166534;"><strong>Reference ID:</strong> ${refundId}</div>`
+              : ''
+          }
+          ${
+            cancelReason
+              ? `<div style="font-size:12px;color:#475569;margin-top:6px;"><strong>Reason:</strong> ${cancelReason}</div>`
+              : ''
+          }
+        </div>`
+      : '';
+
   return `
     <div style="background:#f4f7ff;padding:28px 14px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;">
       <div style="max-width:520px;margin:0 auto;background:#ffffff;border-radius:20px;overflow:hidden;border:1px solid #e2e8f0;">
@@ -96,6 +140,8 @@ function buildOrderEmailHtml({
           <p style="margin:0 0 18px;font-size:13px;line-height:1.5;color:#475569;">
             Hi ${customerName}, ${meta.subtext}
           </p>
+
+          ${refundBlock}
 
           ${
             itemsRows
@@ -119,7 +165,7 @@ function buildOrderEmailHtml({
               <span>${Number(deliveryFee) === 0 ? 'FREE' : `₹${Number(deliveryFee).toFixed(0)}`}</span>
             </div>
             <div style="display:flex;justify-content:space-between;font-size:15px;color:#0f172a;font-weight:900;padding-top:8px;border-top:1px solid #e2e8f0;">
-              <span>Total Paid</span>
+              <span>${type === 'CANCELLED' ? 'Order Total' : 'Total Paid'}</span>
               <span>₹${Number(totalAmount).toFixed(0)}</span>
             </div>
           </div>

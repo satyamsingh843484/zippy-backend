@@ -1,8 +1,18 @@
 const express = require('express');
 const router = express.Router();
+const Razorpay = require('razorpay');
 const Order = require('../models/Order');
 const Coupon = require('../models/Coupon');
+const Wallet = require('../models/Wallet');
 const { sendOrderEmail } = require('../utils/sendOrderEmail');
+
+const razorpay = new Razorpay({
+  key_id: process.env.RAZORPAY_KEY_ID || 'rzp_test_T4Zw9v5VFk4BbP',
+  key_secret: process.env.RAZORPAY_KEY_SECRET || 'Hi0pRW0yRzCHPGpt4S6tknhe',
+});
+
+const formatOrderTag = (orderId) =>
+  `ZIP-${String(orderId || '').slice(-6).toUpperCase()}`;
 
 // API 1: Customer Order Place Karega (Checkout + Coupon Enforcement + Email Notification)
 router.post('/place', async (req, res) => {
@@ -190,7 +200,19 @@ router.post('/update', async (req, res) => {
     const orderId = req.query.orderId;
     const status = req.query.status;
 
-    const updatedOrder = await Order.findByIdAndUpdate(orderId, { status }, { new: true });
+    const existingOrder = await Order.findById(orderId);
+    if (!existingOrder) {
+      return res.status(404).json({ message: 'Order not found' });
+    }
+    if (existingOrder.status === 'CANCELLED') {
+      return res.status(400).json({ message: 'Cancelled orders cannot be updated' });
+    }
+
+    const updatedOrder = await Order.findByIdAndUpdate(
+      orderId,
+      { status },
+      { new: true, runValidators: true }
+    );
 
     if (
       updatedOrder?.customerEmail &&
@@ -212,6 +234,244 @@ router.post('/update', async (req, res) => {
 
     res.status(200).json({ message: 'Order status updated!', order: updatedOrder });
   } catch (error) {
+    res.status(500).json({ message: 'Server Error', error: error.message });
+  }
+});
+
+// API 5: Customer Order Cancel + Auto Refund (Wallet ya Original Payment) + Email
+router.post('/cancel', async (req, res) => {
+  try {
+    const {
+      orderId,
+      refundMethod = 'WALLET',
+      cancelReason = 'Cancelled by customer',
+      userId = '',
+    } = req.body;
+
+    if (!orderId) {
+      return res.status(400).json({ message: 'Order ID is required' });
+    }
+
+    const existingOrder = await Order.findById(orderId);
+    if (!existingOrder) {
+      return res.status(404).json({ message: 'Order not found' });
+    }
+
+    if (existingOrder.status === 'CANCELLED') {
+      return res.status(400).json({ message: 'This order is already cancelled.' });
+    }
+
+    if (existingOrder.status !== 'RECEIVED') {
+      return res.status(400).json({
+        message: 'Order can no longer be cancelled because packing has already started.',
+      });
+    }
+
+    const cleanReason = String(cancelReason || 'Cancelled by customer').trim();
+    const requestedMethod =
+      refundMethod === 'ORIGINAL_PAYMENT' ? 'ORIGINAL_PAYMENT' : 'WALLET';
+
+    const refundAmount = Math.max(
+      0,
+      Math.round(Number(existingOrder.totalAmount || 0) + Number(existingOrder.deliveryFee || 0))
+    );
+
+    const paymentId = String(existingOrder.paymentId || '').trim();
+    const isRazorpayPayment = paymentId.startsWith('pay_');
+    const walletUserId = String(existingOrder.customerId || userId || '').trim();
+
+    // If paid via Wallet originally, "Original Payment" also refunds to Wallet
+    const effectiveRefundMethod =
+      requestedMethod === 'ORIGINAL_PAYMENT' && isRazorpayPayment
+        ? 'ORIGINAL_PAYMENT'
+        : 'WALLET';
+
+    if (effectiveRefundMethod === 'WALLET' && refundAmount > 0 && !walletUserId) {
+      return res.status(400).json({
+        message: 'Wallet account not found for this order. Please select Original Payment Method.',
+      });
+    }
+
+    // Atomically lock order as CANCELLED to prevent duplicate refunds on double-click
+    const lockedOrder = await Order.findOneAndUpdate(
+      { _id: orderId, status: 'RECEIVED' },
+      {
+        $set: {
+          status: 'CANCELLED',
+          cancelledAt: new Date(),
+          cancelReason: cleanReason,
+          refundMethod: refundAmount > 0 ? effectiveRefundMethod : 'NONE',
+          refundStatus: refundAmount > 0 ? 'INITIATED' : 'NONE',
+          refundAmount,
+        },
+      },
+      { new: true }
+    );
+
+    if (!lockedOrder) {
+      return res.status(409).json({
+        message: 'Order was already cancelled or started packing just now.',
+      });
+    }
+
+    let finalRefundStatus = refundAmount > 0 ? 'INITIATED' : 'NONE';
+    let finalRefundId = '';
+    let updatedWalletBalance = null;
+    let walletRefundedAmount = 0;
+    let razorpayRefundedAmount = 0;
+
+    try {
+      if (refundAmount > 0) {
+        const orderTag = formatOrderTag(lockedOrder._id);
+
+        if (effectiveRefundMethod === 'WALLET') {
+          const walletRef = `WREF_${Date.now()}`;
+          const updatedWallet = await Wallet.findOneAndUpdate(
+            { userId: walletUserId },
+            {
+              $inc: { balance: refundAmount },
+              $push: {
+                transactions: {
+                  $each: [
+                    {
+                      type: 'CREDIT',
+                      amount: refundAmount,
+                      title: `Refund for Order #${orderTag}`,
+                      referenceId: String(lockedOrder._id),
+                      createdAt: new Date(),
+                    },
+                  ],
+                  $position: 0,
+                },
+              },
+            },
+            { new: true, upsert: true, setDefaultsOnInsert: true }
+          );
+
+          finalRefundStatus = 'COMPLETED';
+          finalRefundId = walletRef;
+          updatedWalletBalance = updatedWallet.balance;
+          walletRefundedAmount = refundAmount;
+        } else {
+          // Original Payment via Razorpay (supports full & split Wallet+UPI payments)
+          const rzpPayment = await razorpay.payments.fetch(paymentId);
+          const availablePaise = Math.max(
+            0,
+            Number(rzpPayment.amount || 0) - Number(rzpPayment.amount_refunded || 0)
+          );
+          const requestedPaise = Math.round(refundAmount * 100);
+          const rzpPaiseToRefund = Math.min(requestedPaise, availablePaise);
+
+          if (rzpPaiseToRefund > 0) {
+            const rzpRefund = await razorpay.payments.refund(paymentId, {
+              amount: rzpPaiseToRefund,
+              speed: 'normal',
+              notes: {
+                orderId: String(lockedOrder._id),
+                reason: cleanReason,
+              },
+            });
+            finalRefundId = rzpRefund.id || '';
+            razorpayRefundedAmount = Math.round(rzpPaiseToRefund / 100);
+            finalRefundStatus = 'INITIATED';
+          }
+
+          // If split payment (e.g. part Wallet + part Razorpay), refund remaining share to Wallet
+          const remainingRupees = Math.max(0, refundAmount - razorpayRefundedAmount);
+          if (remainingRupees > 0 && walletUserId) {
+            const updatedWallet = await Wallet.findOneAndUpdate(
+              { userId: walletUserId },
+              {
+                $inc: { balance: remainingRupees },
+                $push: {
+                  transactions: {
+                    $each: [
+                      {
+                        type: 'CREDIT',
+                        amount: remainingRupees,
+                        title: `Wallet Refund for Order #${orderTag}`,
+                        referenceId: String(lockedOrder._id),
+                        createdAt: new Date(),
+                      },
+                    ],
+                    $position: 0,
+                  },
+                },
+              },
+              { new: true, upsert: true, setDefaultsOnInsert: true }
+            );
+            updatedWalletBalance = updatedWallet.balance;
+            walletRefundedAmount = remainingRupees;
+            if (!finalRefundId) {
+              finalRefundId = `WREF_${Date.now()}`;
+              finalRefundStatus = 'COMPLETED';
+            }
+          }
+        }
+      }
+    } catch (refundError) {
+      // Rollback order to RECEIVED if Razorpay/Wallet refund failed so user never loses money
+      console.error('Refund failed, rolling back cancellation:', refundError);
+      await Order.findByIdAndUpdate(orderId, {
+        $set: {
+          status: 'RECEIVED',
+          cancelledAt: null,
+          cancelReason: '',
+          refundMethod: 'NONE',
+          refundStatus: 'NONE',
+          refundAmount: 0,
+          refundId: '',
+        },
+      });
+      return res.status(502).json({
+        message: 'Refund could not be processed right now. Please try Zippy Wallet refund or retry.',
+        error: refundError?.error?.description || refundError.message,
+      });
+    }
+
+    const finalOrder = await Order.findByIdAndUpdate(
+      orderId,
+      {
+        $set: {
+          refundStatus: finalRefundStatus,
+          refundId: finalRefundId,
+        },
+      },
+      { new: true }
+    );
+
+    if (finalOrder?.customerEmail) {
+      sendOrderEmail({
+        type: 'CANCELLED',
+        toEmail: finalOrder.customerEmail,
+        orderId: finalOrder._id,
+        customerName: finalOrder.customerName,
+        items: finalOrder.items,
+        totalAmount: refundAmount,
+        discountAmount: finalOrder.discountAmount,
+        couponCode: finalOrder.couponCode,
+        deliveryFee: finalOrder.deliveryFee,
+        deliveryAddress: finalOrder.deliveryAddress,
+        refundMethod: finalOrder.refundMethod,
+        refundStatus: finalOrder.refundStatus,
+        refundAmount: finalOrder.refundAmount,
+        refundId: finalOrder.refundId,
+        cancelReason: finalOrder.cancelReason,
+      }).catch((err) => console.error('Order cancelled email error:', err));
+    }
+
+    res.status(200).json({
+      message:
+        effectiveRefundMethod === 'WALLET'
+          ? `Order cancelled! ₹${refundAmount} credited to your Zippy Wallet.`
+          : `Order cancelled! ₹${refundAmount} refund initiated to your original payment method.`,
+      order: finalOrder,
+      walletBalance: updatedWalletBalance,
+      walletRefundedAmount,
+      razorpayRefundedAmount,
+    });
+  } catch (error) {
+    console.error('Order cancel error:', error);
     res.status(500).json({ message: 'Server Error', error: error.message });
   }
 });

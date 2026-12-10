@@ -6,10 +6,14 @@ const Coupon = require('../models/Coupon');
 const Wallet = require('../models/Wallet');
 const { sendOrderEmail } = require('../utils/sendOrderEmail');
 
-const razorpay = new Razorpay({
-  key_id: process.env.RAZORPAY_KEY_ID || 'rzp_test_T4Zw9v5VFk4BbP',
-  key_secret: process.env.RAZORPAY_KEY_SECRET || 'Hi0pRW0yRzCHPGpt4S6tknhe',
-});
+const getRazorpay = () => {
+  const key_id = process.env.RAZORPAY_KEY_ID;
+  const key_secret = process.env.RAZORPAY_KEY_SECRET;
+  if (!key_id || !key_secret) {
+    throw new Error('Missing RAZORPAY_KEY_ID or RAZORPAY_KEY_SECRET in environment variables');
+  }
+  return new Razorpay({ key_id, key_secret });
+};
 
 const formatOrderTag = (orderId) =>
   `ZIP-${String(orderId || '').slice(-6).toUpperCase()}`;
@@ -354,6 +358,7 @@ router.post('/cancel', async (req, res) => {
           walletRefundedAmount = refundAmount;
         } else {
           // Original Payment via Razorpay (supports full & split Wallet+UPI payments)
+          const razorpay = getRazorpay();
           const rzpPayment = await razorpay.payments.fetch(paymentId);
           const availablePaise = Math.max(
             0,

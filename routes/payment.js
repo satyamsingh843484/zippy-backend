@@ -55,4 +55,48 @@ router.post('/verify-payment', async (req, res) => {
   }
 });
 
+// If your routes use `router`, add this:
+router.post('/mobile-callback', express.urlencoded({ extended: true }), (req, res) => {
+  const {
+    razorpay_payment_id,
+    razorpay_order_id,
+    razorpay_signature,
+  } = req.body || {};
+
+  const payload = razorpay_payment_id
+    ? {
+        type: 'SUCCESS',
+        data: {
+          razorpay_payment_id,
+          razorpay_order_id,
+          razorpay_signature,
+        },
+      }
+    : {
+        type: 'FAILED',
+        message:
+          req.body?.['error[description]'] ||
+          req.body?.error?.description ||
+          'Payment cancelled or failed',
+      };
+
+  const safePayload = JSON.stringify(payload).replace(/</g, '\\u003c');
+
+  res.setHeader('Content-Type', 'text/html');
+  res.send(`<!DOCTYPE html>
+<html>
+  <body style="font-family:-apple-system,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#f4f7ff;color:#0f172a;font-weight:700;">
+    <div>Completing payment...</div>
+    <script>
+      (function() {
+        var msg = ${safePayload};
+        if (window.ReactNativeWebView) {
+          window.ReactNativeWebView.postMessage(JSON.stringify(msg));
+        }
+      })();
+    </script>
+  </body>
+</html>`);
+});
+
 module.exports = router;

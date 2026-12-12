@@ -53,4 +53,31 @@ router.post('/login', async (req, res) => {
     }
 });
 
+// LIVE USER ROLE / APPROVAL STATUS CHECK (Used by Mobile & Web Auto-Refresh)
+router.get('/user/:id', async (req, res) => {
+    try {
+        const param = req.params.id;
+        let user = null;
+
+        if (/^[0-9a-fA-F]{24}$/.test(param)) {
+            user = await User.findById(param).select('-password');
+        }
+        if (!user) {
+            user = await User.findOne({ email: param }).select('-password');
+        }
+        if (!user) {
+            return res.status(404).json({ message: "User not found" });
+        }
+
+        res.status(200).json({
+            id: user._id,
+            name: user.name,
+            email: user.email,
+            role: user.role,
+        });
+    } catch (error) {
+        res.status(500).json({ message: "Server Error", error: error.message });
+    }
+});
+
 module.exports = router;

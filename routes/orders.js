@@ -269,6 +269,34 @@ router.get('/all', async (req, res) => {
   }
 });
 
+router.get('/user/:userId', async (req, res) => {
+  try {
+    const uid = String(req.params.userId || '').trim();
+    const email = String(req.query.email || '').trim().toLowerCase();
+
+    const orFilters = [];
+    if (uid && uid !== 'undefined' && uid !== 'null') {
+      orFilters.push({ customerId: uid });
+    }
+    if (email) {
+      orFilters.push({ customerEmail: email });
+      orFilters.push({ customerId: email });
+    }
+
+    if (orFilters.length === 0) {
+      return res.status(200).json([]);
+    }
+
+    const orders = await Order.find({ $or: orFilters })
+      .sort({ createdAt: -1 })
+      .lean();
+
+    res.status(200).json(orders);
+  } catch (error) {
+    res.status(500).json({ message: 'Failed to load user orders', error: error.message });
+  }
+});
+
 // API 3: Sirf specific seller ke orders lana
 router.get('/seller/:sellerId', async (req, res) => {
   try {

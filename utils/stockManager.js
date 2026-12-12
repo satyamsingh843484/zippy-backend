@@ -27,17 +27,25 @@ function aggregateItemQuantities(items = []) {
 }
 
 /**
- * Ensures any older Product document missing the `stock` field gets initialized
- * before atomic `$gte` checks run.
+ * Ensures any older Product document missing `stock` or `inStock` (or null)
+ * gets initialized before atomic `$gte` checks run.
  */
 async function ensureStockFieldInitialized(productIds = []) {
   if (!productIds.length) return;
+
   await Product.updateMany(
-    { _id: { $in: productIds }, $or: [{ stock: { $exists: false } }, { stock: null }] },
+    {
+      _id: { $in: productIds },
+      $or: [{ stock: { $exists: false } }, { stock: null }],
+    },
     { $set: { stock: 25 } }
   );
+
   await Product.updateMany(
-    { _id: { $in: productIds }, $or: [{ inStock: { $exists: false } }, { inStock: null }] },
+    {
+      _id: { $in: productIds },
+      $or: [{ inStock: { $exists: false } }, { inStock: null }],
+    },
     { $set: { inStock: true } }
   );
 }
@@ -59,18 +67,18 @@ async function reserveStockAtomically(items = []) {
   const reserved = [];
 
   for (const entry of aggregated) {
-    // Conditional atomic decrement: only succeeds if inStock is true AND stock >= qty
+    // Conditional atomic decrement: succeeds if not explicitly out of stock AND stock >= qty
     const updated = await Product.findOneAndUpdate(
-  {
-    _id: entry.productId,
-    inStock: { $ne: false },
-    stock: { $gte: entry.quantity },
-  },
-  {
-    $inc: { stock: -entry.quantity },
-  },
-  { new: true }
-);
+      {
+        _id: entry.productId,
+        inStock: { $ne: false },
+        stock: { $gte: entry.quantity },
+      },
+      {
+        $inc: { stock: -entry.quantity },
+      },
+      { new: true }
+    );
 
     if (!updated) {
       // Roll back every product already decremented in this order

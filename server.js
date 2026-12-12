@@ -1,7 +1,7 @@
 const express = require('express');
 const cors = require('cors');
 const mongoose = require('mongoose');
-require('dotenv').config(); // .env file ko read karne ke liye
+require('dotenv').config();
 
 const app = express();
 const http = require('http');
@@ -9,21 +9,27 @@ const { Server } = require('socket.io');
 
 const server = http.createServer(app);
 const io = new Server(server, {
-  cors: { origin: "*" }
+  cors: {
+    origin: '*',
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+  },
 });
 
-// Socket.io logic
+app.set('io', io);
+
 io.on('connection', (socket) => {
   console.log('🟢 A user connected');
-  
-  // Jab customer payment karega, ye track-order event trigger hoga
+
   socket.on('track-order', (orderId) => {
-    console.log(`Order ${orderId} placed successfully.`);
+    if (!orderId) return;
+    const room = String(orderId).trim();
+    socket.join(room);
+    console.log(`Order ${room} joined tracking room.`);
   });
 });
+
 const PORT = process.env.PORT || 8080;
 
-// Middlewares
 app.use(
   cors({
     origin: true,
@@ -32,35 +38,29 @@ app.use(
   })
 );
 app.use(express.json());
-
-// Upload folder ko public banana (Taki frontend me images dikh sake)
 app.use('/uploads', express.static('uploads'));
-// Routes Import
+
 const authRoutes = require('./routes/auth');
 app.use('/api/auth', authRoutes);
 
-// YAHAN NAYA ROUTE ADD KARO 👇
 const productRoutes = require('./routes/products');
 app.use('/api/products', productRoutes);
 
-// YAHAN NAYA ORDERS ROUTE ADD KARO 👇
 const orderRoutes = require('./routes/orders');
 app.use('/api/orders', orderRoutes);
 
-//PAYMENT ROUTE
 const paymentRoutes = require('./routes/payment');
 app.use('/api/payment', paymentRoutes);
 
-//ADMIN ROUTE
 const adminRoutes = require('./routes/admin');
 app.use('/api/admin', adminRoutes);
 
-// 🔥 REAL DELIVERY ADDRESSES ROUTE
 const addressRoutes = require('./routes/addresses');
 app.use('/api/addresses', addressRoutes);
-// 🔥 REAL ZIPPY WALLET ROUTE
+
 const walletRoutes = require('./routes/wallet');
 app.use('/api/wallet', walletRoutes);
+
 app.use('/api/coupons', require('./routes/coupons'));
 app.use('/api/promotions', require('./routes/promotions'));
 app.use('/api/tickets', require('./routes/tickets'));
@@ -118,25 +118,19 @@ app.post('/api/products/:productId/reviews/:reviewId/helpful', async (req, res) 
   }
 });
 
-// ==========================================
-// 1. MONGODB DATABASE CONNECTION
-// ==========================================
-mongoose.connect(process.env.MONGO_URI)
+mongoose
+  .connect(process.env.MONGO_URI)
   .then(() => {
-      console.log('✅☁️ Cloud MongoDB Database Connected Successfully!');
+    console.log('✅☁️ Cloud MongoDB Database Connected Successfully!');
   })
   .catch((error) => {
-      console.log('❌ MongoDB Connection Error:', error.message);
+    console.log('❌ MongoDB Connection Error:', error.message);
   });
 
-// ==========================================
-// 2. BASIC ROUTE
-// ==========================================
 app.get('/', (req, res) => {
-    res.send("Zippy Backend is Live with Database! 🚀");
+  res.send('Zippy Backend is Live with Database! 🚀');
 });
 
-// Server & WebSockets Start
 server.listen(PORT, () => {
-    console.log(`✅ Zippy Server & WebSockets running on http://localhost:${PORT}`);
+  console.log(`✅ Zippy Server & WebSockets running on http://localhost:${PORT}`);
 });

@@ -298,6 +298,10 @@ router.post('/update', async (req, res) => {
       { status },
       { new: true, runValidators: true }
     );
+    const io = req.app.get('io');
+    if (io && updatedOrder) {
+      io.to(String(updatedOrder._id)).emit('status-update', updatedOrder.status);
+    }
 
     if (
       updatedOrder?.customerEmail &&
@@ -532,6 +536,11 @@ router.post('/cancel', async (req, res) => {
       },
       { new: true }
     );
+
+    const io = req.app.get('io');
+    if (io && finalOrder) {
+      io.to(String(finalOrder._id)).emit('status-update', 'CANCELLED');
+    }
 
     if (finalOrder?.customerEmail) {
       sendOrderEmail({

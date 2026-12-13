@@ -22,6 +22,14 @@ const orderSchema = new mongoose.Schema({
   pricingSnapshotAt: { type: Date, default: Date.now },
 
   sellerId: { type: String, required: true, index: true },
+  riderId: { type: String, default: '', index: true },
+  riderName: { type: String, default: '' },
+  riderPhone: { type: String, default: '' },
+  riderLat: { type: Number, default: null },
+  riderLng: { type: Number, default: null },
+  acceptedAt: { type: Date, default: null },
+  pickedUpAt: { type: Date, default: null },
+  deliveredAt: { type: Date, default: null },
   items: { type: Array, default: [] },
 
   paymentMethod: {

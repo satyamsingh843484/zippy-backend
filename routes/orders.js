@@ -724,4 +724,125 @@ router.post('/cancel', async (req, res) => {
   }
 });
 
+router.get('/rider/available', async (req, res) => {
+  try {
+    const orders = await Order.find({
+      status: { $in: ['PACKING', 'DISPATCHED'] },
+      $or: [{ riderId: '' }, { riderId: null }, { riderId: { $exists: false } }],
+    })
+      .sort({ createdAt: -1 })
+      .lean();
+
+    res.status(200).json(orders);
+  } catch (error) {
+    res.status(500).json({ message: 'Failed to load available deliveries', error: error.message });
+  }
+});
+
+router.get('/rider/:riderId', async (req, res) => {
+  try {
+    const riderId = String(req.params.riderId || '').trim();
+    if (!riderId) return res.status(200).json([]);
+
+    const orders = await Order.find({ riderId })
+      .sort({ createdAt: -1 })
+      .lean();
+
+    res.status(200).json(orders);
+  } catch (error) {
+    res.status(500).json({ message: 'Failed to load rider orders', error: error.message });
+  }
+});
+
+router.patch('/:id/accept-delivery', async (req, res) => {
+  try {
+    const { riderId, riderName = 'Zippy Rider', riderPhone = '' } = req.body || {};
+    if (!riderId) {
+      return res.status(400).json({ message: 'Rider ID is required' });
+    }
+
+    const updatedOrder = await Order.findOneAndUpdate(
+      {
+        _id: req.params.id,
+        status: { $in: ['PACKING', 'DISPATCHED'] },
+        $or: [{ riderId: '' }, { riderId: null }, { riderId: { $exists: false } }],
+      },
+      {
+        $set: {
+          riderId: String(riderId),
+          riderName: String(riderName || 'Zippy Rider').trim(),
+          riderPhone: String(riderPhone || '').trim(),
+          acceptedAt: new Date(),
+        },
+      },
+      { new: true }
+    );
+
+    if (!updatedOrder) {
+      return res.status(409).json({
+        message: 'This delivery was already accepted by another rider or cancelled.',
+      });
+    }
+
+    res.status(200).json({ message: 'Delivery accepted!', order: updatedOrder });
+  } catch (error) {
+    res.status(500).json({ message: 'Server Error', error: error.message });
+  }
+});
+
+router.patch('/:id/rider-pickup', async (req, res) => {
+  try {
+    const { riderId } = req.body || {};
+    const order = await Order.findById(req.params.id);
+    if (!order) return res.status(404).json({ message: 'Order not found' });
+    if (order.status === 'CANCELLED') {
+      return res.status(400).json({ message: 'Order was cancelled by customer' });
+    }
+    if (riderId && order.riderId && String(order.riderId) !== String(riderId)) {
+      return res.status(403).json({ message: 'Order is assigned to another rider' });
+    }
+
+    const updatedOrder = await Order.findByIdAndUpdate(
+      req.params.id,
+      { $set: { status: 'DISPATCHED', pickedUpAt: new Date() } },
+      { new: true }
+    );
+
+    const io = req.app.get('io');
+    if (io && updatedOrder) {
+      io.to(String(updatedOrder._id)).emit('status-update', 'DISPATCHED');
+    }
+
+    res.status(200).json({ message: 'Order picked up & out for delivery!', order: updatedOrder });
+  } catch (error) {
+    res.status(500).json({ message: 'Server Error', error: error.message });
+  }
+});
+
+router.patch('/:id/rider-location', async (req, res) => {
+  try {
+    const { lat, lng } = req.body || {};
+    if (typeof lat !== 'number' || typeof lng !== 'number') {
+      return res.status(400).json({ message: 'Valid lat and lng are required' });
+    }
+
+    const updatedOrder = await Order.findByIdAndUpdate(
+      req.params.id,
+      { $set: { riderLat: lat, riderLng: lng } },
+      { new: true }
+    );
+
+    if (!updatedOrder) return res.status(404).json({ message: 'Order not found' });
+
+    const io = req.app.get('io');
+    if (io) {
+      io.to(String(updatedOrder._id)).emit('rider-location', { lat, lng });
+    }
+
+    res.status(200).json({ ok: true, lat, lng });
+  } catch (error) {
+    res.status(500).json({ message: 'Server Error', error: error.message });
+  }
+});
+
 module.exports = router;

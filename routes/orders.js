@@ -14,6 +14,12 @@ const {
   restoreStockAtomically,
 } = require('../utils/stockManager');
 
+const COD_CONFIG = {
+  ENABLED: true,
+  HANDLING_FEE: 15,
+  MAX_ORDER_AMOUNT: 2000,
+};
+
 const getRazorpay = () => {
   const key_id = process.env.RAZORPAY_KEY_ID;
   const key_secret = process.env.RAZORPAY_KEY_SECRET;
@@ -26,7 +32,14 @@ const getRazorpay = () => {
 const formatOrderTag = (orderId) =>
   `ZIP-${String(orderId || '').slice(-6).toUpperCase()}`;
 
-// API 1: Customer Order Place (Authoritative Server-Side Pricing + Offers + Coupon + Price Snapshot)
+router.get('/cod-config', (req, res) => {
+  res.status(200).json({
+    enabled: COD_CONFIG.ENABLED,
+    handlingFee: COD_CONFIG.HANDLING_FEE,
+    maxOrderAmount: COD_CONFIG.MAX_ORDER_AMOUNT,
+  });
+});
+
 router.post('/place', async (req, res) => {
   try {
     const {
@@ -37,12 +50,35 @@ router.post('/place', async (req, res) => {
       deliveryAddress,
       deliveryNote,
       paymentId,
+      paymentMethod,
+      idempotencyKey,
       couponCode,
     } = req.body;
 
     if (!Array.isArray(cart) || cart.length === 0) {
       return res.status(400).json({ message: 'Cart is empty' });
     }
+
+    const cleanIdempotencyKey = String(idempotencyKey || '').trim();
+    if (cleanIdempotencyKey) {
+      const existingOrders = await Order.find({ idempotencyKey: cleanIdempotencyKey });
+      if (existingOrders.length > 0) {
+        return res.status(200).json({
+          message: 'Order already placed',
+          orders: existingOrders,
+          duplicate: true,
+        });
+      }
+    }
+
+    const rawMethod = String(paymentMethod || '').trim().toUpperCase();
+    const resolvedMethod =
+      rawMethod === 'COD'
+        ? 'COD'
+        : rawMethod === 'WALLET' || String(paymentId || '').startsWith('ZIPPY_WALLET')
+        ? 'WALLET'
+        : 'RAZORPAY';
+    const isCOD = resolvedMethod === 'COD';
 
     const resolvedEmail =
       String(customerEmail || '').trim() ||
@@ -54,7 +90,6 @@ router.post('/place', async (req, res) => {
       String(deliveryAddress?.phone || '').trim() ||
       null;
 
-    // 1. Check user eligibility for NEW_USERS / EXISTING_USERS promotions
     let isNewUser = null;
     if (effectiveUserId) {
       const priorOrder = await Order.exists({
@@ -64,7 +99,6 @@ router.post('/place', async (req, res) => {
       isNewUser = !priorOrder;
     }
 
-    // 2. Authoritative server-side price calculation (ignores tampered client prices)
     const cartPricing = await evaluateCartPricing({
       cart,
       couponCode: cleanCode,
@@ -82,7 +116,19 @@ router.post('/place', async (req, res) => {
       return res.status(400).json({ message: cartPricing.couponError });
     }
 
-    // 2B. Fast-fail if any cart item is out of stock or exceeds available stock
+    if (isCOD) {
+      if (!COD_CONFIG.ENABLED) {
+        return res.status(400).json({ message: 'Cash on Delivery is currently unavailable.' });
+      }
+      if (Number(cartPricing.grandTotal || 0) > COD_CONFIG.MAX_ORDER_AMOUNT) {
+        return res.status(400).json({
+          message: `Cash on Delivery is only available for orders up to ₹${COD_CONFIG.MAX_ORDER_AMOUNT}.`,
+        });
+      }
+    }
+
+    const codFee = isCOD ? COD_CONFIG.HANDLING_FEE : 0;
+
     if (cartPricing.hasStockIssues && cartPricing.stockErrors?.length > 0) {
       return res.status(409).json({
         message: cartPricing.stockErrors[0],
@@ -90,7 +136,6 @@ router.post('/place', async (req, res) => {
       });
     }
 
-    // 2C. Atomically reserve (decrement) stock across all items with rollback protection
     const stockReservation = await reserveStockAtomically(cartPricing.items);
     if (!stockReservation.ok) {
       return res.status(stockReservation.status || 409).json({
@@ -99,7 +144,6 @@ router.post('/place', async (req, res) => {
       });
     }
 
-    // 3. Atomically redeem coupon if applied (restore reserved stock if coupon fails)
     let appliedCouponCode = '';
     if (cartPricing.couponApplied?.code) {
       const redeemResult = await Coupon.redeem({
@@ -113,7 +157,6 @@ router.post('/place', async (req, res) => {
       appliedCouponCode = cartPricing.couponApplied.code;
     }
 
-    // 4. Group server-priced items by seller with immutable snapshots
     const sellerOrders = {};
     cartPricing.items.forEach((item) => {
       const sId = item.sellerId || 'ADMIN_CAFE';
@@ -141,83 +184,90 @@ router.post('/place', async (req, res) => {
     const snapshotTime = new Date();
 
     try {
-    for (let i = 0; i < sellerIds.length; i++) {
-      const sId = sellerIds[i];
-      const bucket = sellerOrders[sId];
+      for (let i = 0; i < sellerIds.length; i++) {
+        const sId = sellerIds[i];
+        const bucket = sellerOrders[sId];
 
-      let sellerCouponDiscount = 0;
-      if (cartPricing.couponDiscount > 0 && cartPricing.subtotalAfterPromos > 0) {
-        if (i === sellerIds.length - 1) {
-          sellerCouponDiscount = Math.min(bucket.subtotalAfterPromos, remainingCouponDiscount);
-        } else {
-          sellerCouponDiscount = Math.min(
-            bucket.subtotalAfterPromos,
-            Math.round(
-              (bucket.subtotalAfterPromos / cartPricing.subtotalAfterPromos) *
-                cartPricing.couponDiscount
-            )
-          );
-          remainingCouponDiscount = Math.max(0, remainingCouponDiscount - sellerCouponDiscount);
+        let sellerCouponDiscount = 0;
+        if (cartPricing.couponDiscount > 0 && cartPricing.subtotalAfterPromos > 0) {
+          if (i === sellerIds.length - 1) {
+            sellerCouponDiscount = Math.min(bucket.subtotalAfterPromos, remainingCouponDiscount);
+          } else {
+            sellerCouponDiscount = Math.min(
+              bucket.subtotalAfterPromos,
+              Math.round(
+                (bucket.subtotalAfterPromos / cartPricing.subtotalAfterPromos) *
+                  cartPricing.couponDiscount
+              )
+            );
+            remainingCouponDiscount = Math.max(0, remainingCouponDiscount - sellerCouponDiscount);
+          }
         }
+
+        const sellerItemOfferDiscount = Math.max(
+          0,
+          bucket.mrpTotal - bucket.subtotalBeforeBogo
+        );
+        const sellerFinalTotal = Math.max(0, bucket.subtotalAfterPromos - sellerCouponDiscount);
+        const sellerDeliveryFee = i === 0 ? cartPricing.deliveryFee : 0;
+        const sellerCodFee = i === 0 ? codFee : 0;
+        const sellerCashToCollect = isCOD
+          ? Math.max(0, Math.round(sellerFinalTotal + sellerDeliveryFee + sellerCodFee))
+          : 0;
+        const sellerDeliverySavings =
+          i === 0 ? Math.max(0, cartPricing.baseDeliveryFee - cartPricing.deliveryFee) : 0;
+        const sellerTotalSavings =
+          sellerItemOfferDiscount +
+          bucket.bogoDiscount +
+          sellerCouponDiscount +
+          sellerDeliverySavings;
+
+        const newOrder = new Order({
+          customerName,
+          customerId: customerId || '',
+          customerEmail: resolvedEmail,
+          mrpTotal: bucket.mrpTotal,
+          sellingTotal: bucket.sellingTotal,
+          subtotalAmount: bucket.subtotalAfterPromos,
+          itemOfferDiscount: sellerItemOfferDiscount,
+          bogoDiscount: bucket.bogoDiscount,
+          couponDiscount: sellerCouponDiscount,
+          discountAmount: sellerCouponDiscount + bucket.bogoDiscount,
+          deliveryFee: sellerDeliveryFee,
+          codFee: sellerCodFee,
+          couponCode: appliedCouponCode,
+          freeDelivery: Boolean(cartPricing.freeDelivery),
+          totalSavings: sellerTotalSavings,
+          totalAmount: sellerFinalTotal,
+          appliedPromotions: cartPricing.appliedPromotions || [],
+          pricingSnapshotAt: snapshotTime,
+          sellerId: sId,
+          items: bucket.items,
+          paymentMethod: resolvedMethod,
+          paymentStatus: isCOD ? 'PENDING' : 'PAID',
+          paymentId: isCOD ? `COD_${Date.now()}` : paymentId || '',
+          cashToCollect: sellerCashToCollect,
+          ...(cleanIdempotencyKey ? { idempotencyKey: cleanIdempotencyKey } : {}),
+          deliveryNote: deliveryNote || '',
+          deliveryAddress: deliveryAddress || {},
+          stockDeducted: true,
+          stockRestored: false,
+        });
+
+        const saved = await newOrder.save();
+        savedOrders.push(saved);
       }
-
-      const sellerItemOfferDiscount = Math.max(
-        0,
-        bucket.mrpTotal - bucket.subtotalBeforeBogo
-      );
-      const sellerFinalTotal = Math.max(0, bucket.subtotalAfterPromos - sellerCouponDiscount);
-      const sellerDeliveryFee = i === 0 ? cartPricing.deliveryFee : 0;
-      const sellerDeliverySavings =
-        i === 0 ? Math.max(0, cartPricing.baseDeliveryFee - cartPricing.deliveryFee) : 0;
-      const sellerTotalSavings =
-        sellerItemOfferDiscount +
-        bucket.bogoDiscount +
-        sellerCouponDiscount +
-        sellerDeliverySavings;
-
-      const newOrder = new Order({
-        customerName,
-        customerId: customerId || '',
-        customerEmail: resolvedEmail,
-        mrpTotal: bucket.mrpTotal,
-        sellingTotal: bucket.sellingTotal,
-        subtotalAmount: bucket.subtotalAfterPromos,
-        itemOfferDiscount: sellerItemOfferDiscount,
-        bogoDiscount: bucket.bogoDiscount,
-        couponDiscount: sellerCouponDiscount,
-        discountAmount: sellerCouponDiscount + bucket.bogoDiscount,
-        deliveryFee: sellerDeliveryFee,
-        couponCode: appliedCouponCode,
-        freeDelivery: Boolean(cartPricing.freeDelivery),
-        totalSavings: sellerTotalSavings,
-        totalAmount: sellerFinalTotal,
-        appliedPromotions: cartPricing.appliedPromotions || [],
-        pricingSnapshotAt: snapshotTime,
-        sellerId: sId,
-        items: bucket.items,
-        paymentId: paymentId || '',
-        deliveryNote: deliveryNote || '',
-        deliveryAddress: deliveryAddress || {},
-        stockDeducted: true,
-        stockRestored: false,
-      });
-
-      const saved = await newOrder.save();
-      savedOrders.push(saved);
-    }
     } catch (orderSaveErr) {
-    if (stockReservation?.reserved?.length > 0) {
-      await restoreStockAtomically(stockReservation.reserved);
+      if (stockReservation?.reserved?.length > 0) {
+        await restoreStockAtomically(stockReservation.reserved);
+      }
+      throw orderSaveErr;
     }
-    throw orderSaveErr;
-  }
 
-    // 5. Record usage limits for applied platform/BOGO/free-delivery promotions
     if (cartPricing.appliedPromotionIds?.length > 0) {
       await recordPromotionUsage(cartPricing.appliedPromotionIds, effectiveUserId);
     }
 
-    // 6. Send instant order confirmation email with server-verified totals
     if (resolvedEmail) {
       sendOrderEmail({
         type: 'PLACED',
@@ -225,7 +275,7 @@ router.post('/place', async (req, res) => {
         orderId: savedOrders[0]?._id,
         customerName,
         items: cartPricing.items,
-        totalAmount: cartPricing.grandTotal,
+        totalAmount: cartPricing.grandTotal + codFee,
         discountAmount:
           cartPricing.couponDiscount +
           cartPricing.bogoSavings +
@@ -237,7 +287,9 @@ router.post('/place', async (req, res) => {
     }
 
     res.status(201).json({
-      message: 'Multi-Vendor Order placed successfully! ⚡',
+      message: isCOD
+        ? 'COD Order placed successfully! Pay cash on delivery.'
+        : 'Multi-Vendor Order placed successfully! ⚡',
       orders: savedOrders,
       couponApplied: cartPricing.couponApplied,
       pricingSummary: {
@@ -248,7 +300,8 @@ router.post('/place', async (req, res) => {
         bogoSavings: cartPricing.bogoSavings,
         couponDiscount: cartPricing.couponDiscount,
         deliveryFee: cartPricing.deliveryFee,
-        grandTotal: cartPricing.grandTotal,
+        codFee,
+        grandTotal: cartPricing.grandTotal + codFee,
         totalSavings: cartPricing.totalSavings,
         appliedPromotions: cartPricing.appliedPromotions,
       },
@@ -259,7 +312,6 @@ router.post('/place', async (req, res) => {
   }
 });
 
-// API 2: Saare Orders Fetch Karna
 router.get('/all', async (req, res) => {
   try {
     const orders = await Order.find().sort({ createdAt: -1 });
@@ -297,7 +349,6 @@ router.get('/user/:userId', async (req, res) => {
   }
 });
 
-// API 3: Sirf specific seller ke orders lana
 router.get('/seller/:sellerId', async (req, res) => {
   try {
     const orders = await Order.find({ sellerId: req.params.sellerId }).sort({ createdAt: -1 });
@@ -307,7 +358,6 @@ router.get('/seller/:sellerId', async (req, res) => {
   }
 });
 
-// API 4: Order Status Update Karna + Email Notification
 router.post('/update', async (req, res) => {
   try {
     const orderId = req.query.orderId;
@@ -341,7 +391,7 @@ router.post('/update', async (req, res) => {
         orderId: updatedOrder._id,
         customerName: updatedOrder.customerName,
         items: updatedOrder.items,
-        totalAmount: updatedOrder.totalAmount,
+        totalAmount: updatedOrder.totalAmount + Number(updatedOrder.codFee || 0),
         discountAmount: updatedOrder.discountAmount,
         couponCode: updatedOrder.couponCode,
         deliveryFee: updatedOrder.deliveryFee,
@@ -355,7 +405,69 @@ router.post('/update', async (req, res) => {
   }
 });
 
-// API 5: Customer Order Cancel + Auto Refund (Wallet ya Original Payment) + Email
+router.patch('/:id/collect-cash', async (req, res) => {
+  try {
+    const { collectedBy = 'Delivery Partner', markDelivered = true } = req.body || {};
+    const order = await Order.findById(req.params.id);
+
+    if (!order) {
+      return res.status(404).json({ message: 'Order not found' });
+    }
+    if (order.paymentMethod !== 'COD') {
+      return res.status(400).json({ message: 'This order is not a Cash on Delivery order.' });
+    }
+    if (order.status === 'CANCELLED') {
+      return res.status(400).json({ message: 'Cannot collect cash for a cancelled order.' });
+    }
+    if (order.paymentStatus === 'PAID') {
+      return res.status(200).json({ message: 'Cash already collected.', order });
+    }
+
+    const updateFields = {
+      paymentStatus: 'PAID',
+      cashCollectedAt: new Date(),
+      cashCollectedBy: String(collectedBy || 'Delivery Partner').trim(),
+    };
+    if (markDelivered) {
+      updateFields.status = 'DELIVERED';
+    }
+
+    const updatedOrder = await Order.findByIdAndUpdate(
+      req.params.id,
+      { $set: updateFields },
+      { new: true, runValidators: true }
+    );
+
+    const io = req.app.get('io');
+    if (io && updatedOrder) {
+      io.to(String(updatedOrder._id)).emit('status-update', updatedOrder.status);
+    }
+
+    if (markDelivered && updatedOrder?.customerEmail) {
+      sendOrderEmail({
+        type: 'DELIVERED',
+        toEmail: updatedOrder.customerEmail,
+        orderId: updatedOrder._id,
+        customerName: updatedOrder.customerName,
+        items: updatedOrder.items,
+        totalAmount: updatedOrder.totalAmount + Number(updatedOrder.codFee || 0),
+        discountAmount: updatedOrder.discountAmount,
+        couponCode: updatedOrder.couponCode,
+        deliveryFee: updatedOrder.deliveryFee,
+        deliveryAddress: updatedOrder.deliveryAddress,
+      }).catch((err) => console.error('COD delivered email error:', err));
+    }
+
+    res.status(200).json({
+      message: 'Cash collected & payment marked PAID!',
+      order: updatedOrder,
+    });
+  } catch (error) {
+    console.error('Collect cash error:', error);
+    res.status(500).json({ message: 'Server Error', error: error.message });
+  }
+});
+
 router.post('/cancel', async (req, res) => {
   try {
     const {
@@ -388,10 +500,15 @@ router.post('/cancel', async (req, res) => {
     const requestedMethod =
       refundMethod === 'ORIGINAL_PAYMENT' ? 'ORIGINAL_PAYMENT' : 'WALLET';
 
-    const refundAmount = Math.max(
-      0,
-      Math.round(Number(existingOrder.totalAmount || 0) + Number(existingOrder.deliveryFee || 0))
-    );
+    const isUnpaidCOD =
+      existingOrder.paymentMethod === 'COD' && existingOrder.paymentStatus !== 'PAID';
+
+    const refundAmount = isUnpaidCOD
+      ? 0
+      : Math.max(
+          0,
+          Math.round(Number(existingOrder.totalAmount || 0) + Number(existingOrder.deliveryFee || 0))
+        );
 
     const paymentId = String(existingOrder.paymentId || '').trim();
     const isRazorpayPayment = paymentId.startsWith('pay_');
@@ -542,7 +659,6 @@ router.post('/cancel', async (req, res) => {
       });
     }
 
-    // Auto-restock cancelled order items (idempotent guard via stockRestored)
     let stockRestoredNow = false;
     let restockedUnits = 0;
     if (lockedOrder.stockDeducted !== false && !lockedOrder.stockRestored) {
@@ -591,10 +707,11 @@ router.post('/cancel', async (req, res) => {
     }
 
     res.status(200).json({
-      message:
-        effectiveRefundMethod === 'WALLET'
-          ? `Order cancelled! ₹${refundAmount} credited to your Zippy Wallet.`
-          : `Order cancelled! ₹${refundAmount} refund initiated to your original payment method.`,
+      message: isUnpaidCOD
+        ? 'COD order cancelled! No payment was charged.'
+        : effectiveRefundMethod === 'WALLET'
+        ? `Order cancelled! ₹${refundAmount} credited to your Zippy Wallet.`
+        : `Order cancelled! ₹${refundAmount} refund initiated to your original payment method.`,
       order: finalOrder,
       walletBalance: updatedWalletBalance,
       walletRefundedAmount,

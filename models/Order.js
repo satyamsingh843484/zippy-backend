@@ -2,10 +2,9 @@ const mongoose = require('mongoose');
 
 const orderSchema = new mongoose.Schema({
   customerName: { type: String, required: true },
-  customerId: { type: String, default: '' },
+  customerId: { type: String, default: '', index: true },
   customerEmail: { type: String, default: '' },
 
-  // Immutable Server-Side Order Price Snapshot
   mrpTotal: { type: Number, default: 0 },
   sellingTotal: { type: Number, default: 0 },
   subtotalAmount: { type: Number, default: 0 },
@@ -14,6 +13,7 @@ const orderSchema = new mongoose.Schema({
   couponDiscount: { type: Number, default: 0 },
   discountAmount: { type: Number, default: 0 },
   deliveryFee: { type: Number, default: 0 },
+  codFee: { type: Number, default: 0 },
   couponCode: { type: String, default: '' },
   freeDelivery: { type: Boolean, default: false },
   totalSavings: { type: Number, default: 0 },
@@ -21,12 +21,25 @@ const orderSchema = new mongoose.Schema({
   appliedPromotions: { type: Array, default: [] },
   pricingSnapshotAt: { type: Date, default: Date.now },
 
-  // Multi-Vendor Logic
-  sellerId: { type: String, required: true },
+  sellerId: { type: String, required: true, index: true },
   items: { type: Array, default: [] },
 
-  // Delivery Address & Payment Details
+  paymentMethod: {
+    type: String,
+    enum: ['RAZORPAY', 'WALLET', 'COD'],
+    default: 'RAZORPAY'
+  },
+  paymentStatus: {
+    type: String,
+    enum: ['PENDING', 'PAID', 'REFUNDED', 'FAILED'],
+    default: 'PAID'
+  },
   paymentId: { type: String, default: '' },
+  cashToCollect: { type: Number, default: 0 },
+  cashCollectedAt: { type: Date, default: null },
+  cashCollectedBy: { type: String, default: '' },
+  idempotencyKey: { type: String, default: undefined, index: true, sparse: true },
+
   deliveryNote: { type: String, default: '' },
   deliveryAddress: {
     label: { type: String, default: 'Home' },
@@ -47,7 +60,6 @@ const orderSchema = new mongoose.Schema({
     default: 'RECEIVED'
   },
 
-  // Cancellation & Refund Tracking
   cancelledAt: { type: Date, default: null },
   cancelReason: { type: String, default: '' },
   refundMethod: {

@@ -1,10 +1,43 @@
 const express = require('express');
+const crypto = require('crypto');
+const nodemailer = require('nodemailer');
 const router = express.Router();
 const User = require('../models/User');
 
+const hashSecret = (val) =>
+  crypto.createHash('sha256').update(String(val || '')).digest('hex');
+
+const sendAuthEmail = async ({ to, subject, html }) => {
+  const user = process.env.EMAIL_USER || process.env.SMTP_USER;
+  const pass = process.env.EMAIL_PASS || process.env.SMTP_PASS;
+  if (!user || !pass) {
+    console.log(`[AUTH EMAIL FALLBACK] To: ${to} | ${subject}`);
+    return false;
+  }
+  const transporter = nodemailer.createTransport({
+    service: 'gmail',
+    auth: { user, pass },
+  });
+  await transporter.sendMail({
+    from: `"Zippy Express" <${user}>`,
+    to,
+    subject,
+    html,
+  });
+  return true;
+};
+
 router.post('/register', async (req, res) => {
   try {
-    const { name, email, password, role, phone = '', vehicleType = 'Bike' } = req.body;
+    const {
+      name,
+      email,
+      password,
+      role,
+      phone = '',
+      vehicleType = 'Bike',
+      referralCode = '',
+    } = req.body;
 
     let user = await User.findOne({ email });
     if (user) return res.status(400).json({ message: 'User already exists' });
@@ -26,6 +59,11 @@ router.post('/register', async (req, res) => {
       phone: String(phone || '').trim(),
       vehicleType: String(vehicleType || 'Bike').trim(),
       isOnline: false,
+      referredBy: String(referralCode || '').trim().toUpperCase(),
+      referralCode: `ZIPPY-${String(name || 'USR')
+        .replace(/\s+/g, '')
+        .slice(0, 4)
+        .toUpperCase()}${Math.floor(10 + Math.random() * 90)}`,
     });
     await user.save();
 
@@ -114,4 +152,128 @@ router.patch('/rider/:id/online', async (req, res) => {
   }
 });
 
+router.post('/forgot-password/request', async (req, res) => {
+  try {
+    const cleanEmail = String(req.body?.email || '').trim().toLowerCase();
+    if (!cleanEmail) {
+      return res.status(400).json({ message: 'Email is required.' });
+    }
+    const user = await User.findOne({ email: cleanEmail });
+    if (!user) {
+      return res.status(404).json({ message: 'No account found with this email.' });
+    }
+
+    const otp = String(Math.floor(100000 + Math.random() * 900000));
+    user.resetOtpHash = hashSecret(otp);
+    user.resetOtpExpiresAt = new Date(Date.now() + 10 * 60 * 1000);
+    await user.save();
+
+    await sendAuthEmail({
+      to: cleanEmail,
+      subject: 'Zippy Password Reset OTP',
+      html: `<p>Your Zippy password reset OTP is <b>${otp}</b>. It expires in 10 minutes.</p>`,
+    }).catch(() => {});
+
+    res.status(200).json({ message: '6-digit reset OTP sent to your email.' });
+  } catch (error) {
+    res.status(500).json({ message: 'Server Error', error: error.message });
+  }
+});
+
+router.post('/forgot-password/reset', async (req, res) => {
+  try {
+    const cleanEmail = String(req.body?.email || '').trim().toLowerCase();
+    const cleanOtp = String(req.body?.otp || '').trim();
+    const newPassword = String(req.body?.newPassword || '');
+
+    if (!cleanEmail || !cleanOtp || newPassword.length < 6) {
+      return res.status(400).json({
+        message: 'Provide email, 6-digit OTP, and a new password (min 6 chars).',
+      });
+    }
+
+    const user = await User.findOne({ email: cleanEmail });
+    if (
+      !user ||
+      !user.resetOtpHash ||
+      !user.resetOtpExpiresAt ||
+      user.resetOtpExpiresAt < new Date() ||
+      user.resetOtpHash !== hashSecret(cleanOtp)
+    ) {
+      return res.status(400).json({ message: 'Invalid or expired OTP.' });
+    }
+
+    user.password = newPassword;
+    user.resetOtpHash = '';
+    user.resetOtpExpiresAt = null;
+    await user.save();
+
+    res.status(200).json({ message: 'Password updated! You can sign in now.' });
+  } catch (error) {
+    res.status(500).json({ message: 'Server Error', error: error.message });
+  }
+});
+
+router.post('/magic-link/request', async (req, res) => {
+  try {
+    const cleanEmail = String(req.body?.email || '').trim().toLowerCase();
+    if (!cleanEmail) {
+      return res.status(400).json({ message: 'Email is required.' });
+    }
+
+    const user = await User.findOne({ email: cleanEmail });
+    if (!user) {
+      return res.status(404).json({ message: 'No account found with this email.' });
+    }
+
+    const token = String(Math.floor(100000 + Math.random() * 900000));
+    user.magicTokenHash = hashSecret(token);
+    user.magicTokenExpiresAt = new Date(Date.now() + 10 * 60 * 1000);
+    await user.save();
+
+    await sendAuthEmail({
+      to: cleanEmail,
+      subject: 'Your Zippy Magic Sign-In Code',
+      html: `<p>Use this one-time Magic Sign-In code to log in instantly: <b>${token}</b> (valid for 10 mins).</p>`,
+    }).catch(() => {});
+
+    res.status(200).json({ message: 'Magic sign-in code sent to your email.' });
+  } catch (error) {
+    res.status(500).json({ message: 'Server Error', error: error.message });
+  }
+});
+
+router.post('/magic-link/verify', async (req, res) => {
+  try {
+    const cleanEmail = String(req.body?.email || '').trim().toLowerCase();
+    const cleanToken = String(req.body?.token || '').trim();
+
+    const user = await User.findOne({ email: cleanEmail });
+    if (
+      !user ||
+      !user.magicTokenHash ||
+      !user.magicTokenExpiresAt ||
+      user.magicTokenExpiresAt < new Date() ||
+      user.magicTokenHash !== hashSecret(cleanToken)
+    ) {
+      return res.status(400).json({ message: 'Invalid or expired magic code.' });
+    }
+
+    user.magicTokenHash = '';
+    user.magicTokenExpiresAt = null;
+    await user.save();
+
+    res.status(200).json({
+      id: user._id,
+      name: user.name,
+      email: user.email,
+      role: user.role,
+      phone: user.phone || '',
+      isOnline: Boolean(user.isOnline),
+      vehicleType: user.vehicleType || 'Bike',
+    });
+  } catch (error) {
+    res.status(500).json({ message: 'Server Error', error: error.message });
+  }
+});
 module.exports = router;

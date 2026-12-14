@@ -13,7 +13,7 @@ router.post('/register', async (req, res) => {
     if (role === 'SELLER') {
       secureRole = 'PENDING_SELLER';
     } else if (role === 'RIDER') {
-      secureRole = 'RIDER';
+      secureRole = 'PENDING_RIDER';
     } else if (role === 'ADMIN') {
       secureRole = 'CUSTOMER';
     }

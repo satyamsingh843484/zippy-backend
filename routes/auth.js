@@ -8,22 +8,32 @@ const hashSecret = (val) =>
   crypto.createHash('sha256').update(String(val || '')).digest('hex');
 
 const sendAuthEmail = async ({ to, subject, html }) => {
-  const user = process.env.EMAIL_USER || process.env.SMTP_USER;
-  const pass = process.env.EMAIL_PASS || process.env.SMTP_PASS;
+  const user = String(process.env.EMAIL_USER || process.env.SMTP_USER || '').trim();
+  const pass = String(process.env.EMAIL_PASS || process.env.SMTP_PASS || '')
+    .replace(/\s+/g, '')
+    .trim();
+
   if (!user || !pass) {
-    console.log(`[AUTH EMAIL FALLBACK] To: ${to} | ${subject}`);
-    return false;
+    throw new Error('EMAIL_USER or EMAIL_PASS is missing on the server.');
   }
+
   const transporter = nodemailer.createTransport({
-    service: 'gmail',
+    host: 'smtp.gmail.com',
+    port: 465,
+    secure: true,
+    connectionTimeout: 10000,
+    greetingTimeout: 10000,
+    socketTimeout: 10000,
     auth: { user, pass },
   });
+
   await transporter.sendMail({
     from: `"Zippy Express" <${user}>`,
     to,
     subject,
     html,
   });
+
   return true;
 };
 
@@ -172,11 +182,12 @@ router.post('/forgot-password/request', async (req, res) => {
       to: cleanEmail,
       subject: 'Zippy Password Reset OTP',
       html: `<p>Your Zippy password reset OTP is <b>${otp}</b>. It expires in 10 minutes.</p>`,
-    }).catch(() => {});
+    });
 
     res.status(200).json({ message: '6-digit reset OTP sent to your email.' });
   } catch (error) {
-    res.status(500).json({ message: 'Server Error', error: error.message });
+    console.error('[FORGOT PASSWORD ERROR]', error.message);
+    res.status(500).json({ message: error.message || 'Failed to send OTP email.' });
   }
 });
 

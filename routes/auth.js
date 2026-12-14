@@ -1,6 +1,5 @@
 const express = require('express');
 const crypto = require('crypto');
-const nodemailer = require('nodemailer');
 const router = express.Router();
 const User = require('../models/User');
 
@@ -8,31 +7,32 @@ const hashSecret = (val) =>
   crypto.createHash('sha256').update(String(val || '')).digest('hex');
 
 const sendAuthEmail = async ({ to, subject, html }) => {
-  const user = String(process.env.EMAIL_USER || process.env.SMTP_USER || '').trim();
-  const pass = String(process.env.EMAIL_PASS || process.env.SMTP_PASS || '')
-    .replace(/\s+/g, '')
-    .trim();
+  const apiKey = String(process.env.BREVO_API_KEY || '').trim();
+  const senderEmail = String(process.env.EMAIL_USER || '').trim();
 
-  if (!user || !pass) {
-    throw new Error('EMAIL_USER or EMAIL_PASS is missing on the server.');
+  if (!apiKey || !senderEmail) {
+    throw new Error('BREVO_API_KEY or EMAIL_USER is missing on the server.');
   }
 
-  const transporter = nodemailer.createTransport({
-    host: 'smtp.gmail.com',
-    port: 465,
-    secure: true,
-    connectionTimeout: 10000,
-    greetingTimeout: 10000,
-    socketTimeout: 10000,
-    auth: { user, pass },
+  const res = await fetch('https://api.brevo.com/v3/smtp/email', {
+    method: 'POST',
+    headers: {
+      accept: 'application/json',
+      'content-type': 'application/json',
+      'api-key': apiKey,
+    },
+    body: JSON.stringify({
+      sender: { name: 'Zippy Express', email: senderEmail },
+      to: [{ email: to }],
+      subject,
+      htmlContent: html,
+    }),
   });
 
-  await transporter.sendMail({
-    from: `"Zippy Express" <${user}>`,
-    to,
-    subject,
-    html,
-  });
+  if (!res.ok) {
+    const errData = await res.json().catch(() => ({}));
+    throw new Error(errData.message || `Email API failed (${res.status})`);
+  }
 
   return true;
 };
@@ -246,11 +246,12 @@ router.post('/magic-link/request', async (req, res) => {
       to: cleanEmail,
       subject: 'Your Zippy Magic Sign-In Code',
       html: `<p>Use this one-time Magic Sign-In code to log in instantly: <b>${token}</b> (valid for 10 mins).</p>`,
-    }).catch(() => {});
+    });
 
     res.status(200).json({ message: 'Magic sign-in code sent to your email.' });
   } catch (error) {
-    res.status(500).json({ message: 'Server Error', error: error.message });
+    console.error('[MAGIC LINK ERROR]', error.message);
+    res.status(500).json({ message: error.message || 'Failed to send magic code.' });
   }
 });
 

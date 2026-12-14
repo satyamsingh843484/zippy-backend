@@ -30,6 +30,12 @@ const orderSchema = new mongoose.Schema({
   acceptedAt: { type: Date, default: null },
   pickedUpAt: { type: Date, default: null },
   deliveredAt: { type: Date, default: null },
+  deliveryOtpEnc: { type: String, default: '' },
+  deliveryOtpHash: { type: String, default: '' },
+  deliveryOtpSalt: { type: String, default: '' },
+  deliveryOtpVerified: { type: Boolean, default: false },
+  deliveryOtpVerifiedAt: { type: Date, default: null },
+  deliveryOtpAttempts: { type: Number, default: 0 },
   items: { type: Array, default: [] },
 
   paymentMethod: {

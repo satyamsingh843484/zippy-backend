@@ -1,6 +1,14 @@
 const express = require('express');
 const router = express.Router();
 const Razorpay = require('razorpay');
+const crypto = require('crypto');
+const {
+  generateDeliveryOtp,
+  encryptOtp,
+  decryptOtp,
+  hashOtp,
+  verifyOtpHash,
+} = require('../utils/otpCrypto');
 const Order = require('../models/Order');
 const Coupon = require('../models/Coupon');
 const Wallet = require('../models/Wallet');
@@ -31,6 +39,27 @@ const getRazorpay = () => {
 
 const formatOrderTag = (orderId) =>
   `ZIP-${String(orderId || '').slice(-6).toUpperCase()}`;
+
+const stripOtpSecrets = (orderDoc) => {
+  const obj = orderDoc?.toObject ? orderDoc.toObject() : { ...orderDoc };
+  delete obj.deliveryOtpEnc;
+  delete obj.deliveryOtpHash;
+  delete obj.deliveryOtpSalt;
+  return obj;
+};
+
+const attachCustomerOtp = (orderDoc) => {
+  const obj = orderDoc?.toObject ? orderDoc.toObject() : { ...orderDoc };
+  const isActive = obj.status !== 'DELIVERED' && obj.status !== 'CANCELLED';
+  const plainOtp = isActive && obj.deliveryOtpEnc ? decryptOtp(obj.deliveryOtpEnc) : '';
+  delete obj.deliveryOtpEnc;
+  delete obj.deliveryOtpHash;
+  delete obj.deliveryOtpSalt;
+  return {
+    ...obj,
+    deliveryOtp: plainOtp,
+  };
+};
 
 router.get('/cod-config', (req, res) => {
   res.status(200).json({
@@ -222,6 +251,11 @@ router.post('/place', async (req, res) => {
           sellerCouponDiscount +
           sellerDeliverySavings;
 
+        const plainOtp = generateDeliveryOtp();
+        const otpSalt = crypto.randomBytes(8).toString('hex');
+        const deliveryOtpEnc = encryptOtp(plainOtp);
+        const deliveryOtpHash = hashOtp(plainOtp, otpSalt);
+
         const newOrder = new Order({
           customerName,
           customerId: customerId || '',
@@ -252,6 +286,11 @@ router.post('/place', async (req, res) => {
           deliveryAddress: deliveryAddress || {},
           stockDeducted: true,
           stockRestored: false,
+          deliveryOtpEnc,
+          deliveryOtpHash,
+          deliveryOtpSalt: otpSalt,
+          deliveryOtpVerified: false,
+          deliveryOtpAttempts: 0,
         });
 
         const saved = await newOrder.save();
@@ -290,7 +329,7 @@ router.post('/place', async (req, res) => {
       message: isCOD
         ? 'COD Order placed successfully! Pay cash on delivery.'
         : 'Multi-Vendor Order placed successfully! ⚡',
-      orders: savedOrders,
+      orders: savedOrders.map(attachCustomerOtp),
       couponApplied: cartPricing.couponApplied,
       pricingSummary: {
         mrpTotal: cartPricing.mrpTotal,
@@ -314,7 +353,9 @@ router.post('/place', async (req, res) => {
 
 router.get('/all', async (req, res) => {
   try {
-    const orders = await Order.find().sort({ createdAt: -1 });
+    const orders = await Order.find()
+      .select('-deliveryOtpEnc -deliveryOtpHash -deliveryOtpSalt')
+      .sort({ createdAt: -1 });
     res.status(200).json(orders);
   } catch (error) {
     res.status(500).json({ message: 'Server Error', error: error.message });
@@ -343,7 +384,7 @@ router.get('/user/:userId', async (req, res) => {
       .sort({ createdAt: -1 })
       .lean();
 
-    res.status(200).json(orders);
+    res.status(200).json(orders.map(attachCustomerOtp));
   } catch (error) {
     res.status(500).json({ message: 'Failed to load user orders', error: error.message });
   }
@@ -351,7 +392,9 @@ router.get('/user/:userId', async (req, res) => {
 
 router.get('/seller/:sellerId', async (req, res) => {
   try {
-    const orders = await Order.find({ sellerId: req.params.sellerId }).sort({ createdAt: -1 });
+    const orders = await Order.find({ sellerId: req.params.sellerId })
+      .select('-deliveryOtpEnc -deliveryOtpHash -deliveryOtpSalt')
+      .sort({ createdAt: -1 });
     res.status(200).json(orders);
   } catch (error) {
     res.status(500).json({ message: 'Server Error', error: error.message });
@@ -730,6 +773,7 @@ router.get('/rider/available', async (req, res) => {
       status: { $in: ['PACKING', 'DISPATCHED'] },
       $or: [{ riderId: '' }, { riderId: null }, { riderId: { $exists: false } }],
     })
+      .select('-deliveryOtpEnc -deliveryOtpHash -deliveryOtpSalt')
       .sort({ createdAt: -1 })
       .lean();
 
@@ -745,6 +789,7 @@ router.get('/rider/:riderId', async (req, res) => {
     if (!riderId) return res.status(200).json([]);
 
     const orders = await Order.find({ riderId })
+      .select('-deliveryOtpEnc -deliveryOtpHash -deliveryOtpSalt')
       .sort({ createdAt: -1 })
       .lean();
 
@@ -841,6 +886,109 @@ router.patch('/:id/rider-location', async (req, res) => {
 
     res.status(200).json({ ok: true, lat, lng });
   } catch (error) {
+    res.status(500).json({ message: 'Server Error', error: error.message });
+  }
+});
+
+router.patch('/:id/verify-delivery-otp', async (req, res) => {
+  try {
+    const { otp = '', riderId = '', collectedBy = 'Zippy Rider' } = req.body || {};
+    const cleanOtp = String(otp || '').trim();
+
+    if (!/^\d{4}$/.test(cleanOtp)) {
+      return res.status(400).json({ message: 'Please enter a valid 4-digit delivery PIN.' });
+    }
+
+    const order = await Order.findById(req.params.id);
+    if (!order) {
+      return res.status(404).json({ message: 'Order not found' });
+    }
+    if (order.status === 'CANCELLED') {
+      return res.status(400).json({ message: 'Cannot deliver a cancelled order.' });
+    }
+    if (order.status === 'DELIVERED') {
+      return res.status(200).json({
+        message: 'Order already delivered.',
+        order: stripOtpSecrets(order),
+      });
+    }
+    if (riderId && order.riderId && String(order.riderId) !== String(riderId)) {
+      return res.status(403).json({ message: 'This order is assigned to another rider.' });
+    }
+
+    const maxAttempts = 5;
+    if (Number(order.deliveryOtpAttempts || 0) >= maxAttempts) {
+      return res.status(429).json({
+        message: 'Maximum OTP attempts reached. Please contact Zippy Support.',
+      });
+    }
+
+    const isValid = verifyOtpHash(cleanOtp, order.deliveryOtpHash, order.deliveryOtpSalt);
+    if (!isValid) {
+      const nextAttempts = Number(order.deliveryOtpAttempts || 0) + 1;
+      await Order.findByIdAndUpdate(req.params.id, {
+        $set: { deliveryOtpAttempts: nextAttempts },
+      });
+      const left = Math.max(0, maxAttempts - nextAttempts);
+      return res.status(400).json({
+        message:
+          left > 0
+            ? `Incorrect PIN. ${left} attempt(s) remaining.`
+            : 'Incorrect PIN. Maximum attempts reached.',
+      });
+    }
+
+    const now = new Date();
+    const isCodUnpaid = order.paymentMethod === 'COD' && order.paymentStatus !== 'PAID';
+
+    const updateFields = {
+      status: 'DELIVERED',
+      deliveredAt: now,
+      deliveryOtpVerified: true,
+      deliveryOtpVerifiedAt: now,
+      ...(isCodUnpaid
+        ? {
+            paymentStatus: 'PAID',
+            cashCollectedAt: now,
+            cashCollectedBy: String(collectedBy || 'Zippy Rider').trim(),
+          }
+        : {}),
+    };
+
+    const updatedOrder = await Order.findByIdAndUpdate(
+      req.params.id,
+      { $set: updateFields },
+      { new: true, runValidators: true }
+    );
+
+    const io = req.app.get('io');
+    if (io && updatedOrder) {
+      io.to(String(updatedOrder._id)).emit('status-update', 'DELIVERED');
+    }
+
+    if (updatedOrder?.customerEmail) {
+      sendOrderEmail({
+        type: 'DELIVERED',
+        toEmail: updatedOrder.customerEmail,
+        orderId: updatedOrder._id,
+        customerName: updatedOrder.customerName,
+        items: updatedOrder.items,
+        totalAmount: updatedOrder.totalAmount + Number(updatedOrder.codFee || 0),
+        discountAmount: updatedOrder.discountAmount,
+        couponCode: updatedOrder.couponCode,
+        deliveryFee: updatedOrder.deliveryFee,
+        deliveryAddress: updatedOrder.deliveryAddress,
+      }).catch((err) => console.error('OTP delivered email error:', err));
+    }
+
+    res.status(200).json({
+      message: isCodUnpaid
+        ? 'PIN verified & COD cash confirmed! Order Delivered.'
+        : 'PIN verified! Order Delivered.',
+      order: stripOtpSecrets(updatedOrder),
+    });
+  } catch (error) {
+    console.error('Verify delivery OTP error:', error);
     res.status(500).json({ message: 'Server Error', error: error.message });
   }
 });
